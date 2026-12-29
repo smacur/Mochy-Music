@@ -1,7 +1,7 @@
-// CarHomeTab.kt
-
 package com.mochyy.mochymusic.car.screens
 
+import androidx.car.app.model.Action
+import androidx.car.app.model.CarColor
 import androidx.car.app.model.CarIcon
 import androidx.car.app.model.RowSection
 import androidx.car.app.model.SectionedItemTemplate
@@ -50,8 +50,18 @@ internal class CarHomeTab(app: CarApp) : CarDataTab<CarHomeTab.Data>(app, "home"
         if (data.picks.isEmpty() && data.shelves.isEmpty()) {
             template.addSection(RowSection.Builder().setNoItemsMessage(app.string(R.string.car_home_empty)).build())
         }
-        return template.addAction(app.searchButton()).addAction(app.playerButton()).build()
+        return template
+            .addAction(app.searchButton().withFabBackground(CarColor.SECONDARY))
+            .addAction(app.playerButton().withFabBackground(CarColor.PRIMARY))
+            .build()
     }
 
     override fun loadingTemplate(): Template = SectionedItemTemplate.Builder().setLoading(true).build()
+
+    private fun Action.withFabBackground(color: CarColor): Action =
+        if (backgroundColor == null || backgroundColor == CarColor.DEFAULT) {
+            Action.Builder(this).setBackgroundColor(color).build()
+        } else {
+            this
+        }
 }
