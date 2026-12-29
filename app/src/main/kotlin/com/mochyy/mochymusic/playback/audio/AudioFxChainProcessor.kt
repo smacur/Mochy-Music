@@ -113,6 +113,15 @@ class AudioFxChainProcessor(
             stage.routeBypassed = AudioStage.Sims in route
             bypassed = route
         }
+        if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass() && karaoke.isBackpressured()) {
+            val ready = karaoke.drainReadyOutput()
+            outputBuffer = if (ready.hasRemaining()) {
+                runAfterKaraoke(ready, ownedStart = true)
+            } else {
+                EMPTY_BUFFER
+            }
+            return
+        }
         var cur = inputBuffer
         var owned = false
 
