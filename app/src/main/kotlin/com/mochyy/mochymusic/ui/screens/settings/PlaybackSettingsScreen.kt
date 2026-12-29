@@ -11,7 +11,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MonetizationOn
+import androidx.compose.material.icons.rounded.MusicOff
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -386,14 +396,14 @@ private fun sponsorBlockItems(): List<SettingsItem> {
             key = "SponsorBlock",
             title = "SponsorBlock",
             description = "Automatycznie pomijaj wybrane fragmenty w utworach z YouTube",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.Shield),
             checked = enabled,
             onCheckedChange = onEnabledChange,
         ),
         switchItem(
             key = "SponsorBlock notification",
             title = "Powiadomienie o pominięciu",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.Notifications),
             checked = showToast,
             onCheckedChange = onShowToastChange,
             subOptionOf = enabled,
@@ -402,7 +412,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
             key = "SponsorBlock music_offtopic",
             title = "Fragmenty pozamuzyczne",
             description = "Gadki, scenki i cisza w teledyskach",
-            icon = painterResource(R.drawable.music_note),
+            icon = rememberVectorPainter(Icons.Rounded.MusicOff),
             checked = musicOfftopic,
             onCheckedChange = onMusicOfftopicChange,
             subOptionOf = enabled,
@@ -411,7 +421,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
             key = "SponsorBlock sponsor",
             title = "Sponsorzy",
             description = "Płatne promocje i reklamy",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.MonetizationOn),
             checked = sponsor,
             onCheckedChange = onSponsorChange,
             subOptionOf = enabled,
@@ -420,7 +430,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
             key = "SponsorBlock selfpromo",
             title = "Autopromocja",
             description = "Nieopłacona reklama własnych produktów i linków",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.Campaign),
             checked = selfPromo,
             onCheckedChange = onSelfPromoChange,
             subOptionOf = enabled,
@@ -429,7 +439,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
             key = "SponsorBlock interaction",
             title = "Prośby o subskrypcję",
             description = "Przypomnienia o lajkach, subskrypcji i komentarzach",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.ThumbUp),
             checked = interaction,
             onCheckedChange = onInteractionChange,
             subOptionOf = enabled,
@@ -437,7 +447,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
         switchItem(
             key = "SponsorBlock intro",
             title = "Intro / przerwa na początku",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.HourglassTop),
             checked = intro,
             onCheckedChange = onIntroChange,
             subOptionOf = enabled,
@@ -445,7 +455,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
         switchItem(
             key = "SponsorBlock outro",
             title = "Outro / napisy końcowe",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.Subtitles),
             checked = outro,
             onCheckedChange = onOutroChange,
             subOptionOf = enabled,
@@ -453,7 +463,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
         switchItem(
             key = "SponsorBlock preview",
             title = "Zapowiedzi / skróty",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.FastForward),
             checked = preview,
             onCheckedChange = onPreviewChange,
             subOptionOf = enabled,
@@ -461,7 +471,7 @@ private fun sponsorBlockItems(): List<SettingsItem> {
         switchItem(
             key = "SponsorBlock filler",
             title = "Wypełniacze / dygresje",
-            icon = painterResource(R.drawable.skip_next),
+            icon = rememberVectorPainter(Icons.Rounded.Mic),
             checked = filler,
             onCheckedChange = onFillerChange,
             subOptionOf = enabled,
