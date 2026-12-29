@@ -12,7 +12,15 @@ import androidx.compose.material3.Scaffold
 import com.mochyy.mochymusic.ui.component.AppSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import com.mochyy.mochymusic.constants.KaraokeEnabledKey
+import com.mochyy.mochymusic.playback.audio.KaraokeModelManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,8 +95,11 @@ fun ExperimentalSettingsScreen(navController: NavController) {
     )
     val unlockLandscapeTitle = stringResource(R.string.experimental_unlock_landscape)
 
+    val (karaokeEnabled, onKaraokeEnabledChange) = rememberPreference(KaraokeEnabledKey, defaultValue = false)
+    val karaokeModelStatus by KaraokeModelManager.status.collectAsState()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { KaraokeModelManager.refreshStatus(context) }
     val sheetState = LocalBottomSheetPageState.current
 
     SubSettingsScaffold(
@@ -98,6 +109,55 @@ fun ExperimentalSettingsScreen(navController: NavController) {
             SettingsGroup(
                 style = SettingsGroupStyle.Grouped,
                 items = buildList {
+                    add(
+                        SettingsItem(
+                            title = { Text("Tryb Karaoke (AI)") },
+                            highlightKey = "Tryb Karaoke",
+                            description = { Text("Wyciszanie wokalu na żywo z suwakiem na ekranie tekstów") },
+                            icon = rememberVectorPainter(Icons.Rounded.Mic),
+                            iconShape = com.mochyy.mochymusic.ui.theme.CircleShape,
+                            onClick = { onKaraokeEnabledChange(!karaokeEnabled) },
+                            trailingContent = {
+                                AppSwitch(checked = karaokeEnabled, onCheckedChange = onKaraokeEnabledChange)
+                            }
+                        )
+                    )
+                    add(
+                        SettingsItem(
+                            title = { Text("Model AI Karaoke (UVR-MDX-NET)") },
+                            highlightKey = "Model AI Karaoke",
+                            description = {
+                                Text(
+                                    when (val st = karaokeModelStatus) {
+                                        is KaraokeModelManager.Status.NotDownloaded ->
+                                            "Nie pobrano — dotknij, aby pobrać model (~50 MB)"
+                                        is KaraokeModelManager.Status.Downloading -> {
+                                            val pct = (st.progress * 100f).toInt()
+                                            if (st.totalMb > 0f) {
+                                                "Pobieranie $pct% (%.1f / %.1f MB)".format(st.downloadedMb, st.totalMb)
+                                            } else {
+                                                "Pobieranie... (%.1f MB)".format(st.downloadedMb)
+                                            }
+                                        }
+                                        is KaraokeModelManager.Status.Ready ->
+                                            "Pobrany (%.1f MB) — dotknij, aby usunąć".format(st.sizeMb)
+                                        is KaraokeModelManager.Status.Error ->
+                                            "Błąd: ${st.message} — dotknij, aby ponowić"
+                                    }
+                                )
+                            },
+                            icon = rememberVectorPainter(Icons.Rounded.Download),
+                            iconShape = com.mochyy.mochymusic.ui.theme.CircleShape,
+                            isSubOption = true,
+                            onClick = {
+                                when (karaokeModelStatus) {
+                                    is KaraokeModelManager.Status.Downloading -> Unit
+                                    is KaraokeModelManager.Status.Ready -> KaraokeModelManager.deleteModel(context)
+                                    else -> coroutineScope.launch { KaraokeModelManager.downloadModel(context) }
+                                }
+                            }
+                        )
+                    )
                     add(
                         SettingsItem(
                             title = { Text(unlockLandscapeTitle) },
