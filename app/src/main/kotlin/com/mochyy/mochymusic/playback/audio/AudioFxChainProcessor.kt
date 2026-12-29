@@ -81,11 +81,21 @@ class AudioFxChainProcessor(
     override fun queueInput(inputBuffer: ByteBuffer) {
         val bytes = inputBuffer.remaining()
         if (bytes == 0) {
-            if (inputEnded && (activeMask and BitEq) != 0 && !eq.isEnded()) {
-                eq.queueInput(inputBuffer)
-                val tail = eq.getOutput()
-                if (tail.hasRemaining()) {
-                    outputBuffer = runDownstream(tail, ownedStart = true)
+            if (inputEnded) {
+                if ((activeMask and BitEq) != 0 && !eq.isEnded()) {
+                    eq.queueInput(inputBuffer)
+                    val tail = eq.getOutput()
+                    if (tail.hasRemaining()) {
+                        outputBuffer = runDownstream(tail, ownedStart = true)
+                        return
+                    }
+                }
+                if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass() && !karaoke.isEnded()) {
+                    karaoke.queueInput(inputBuffer)
+                    val tail = karaoke.getOutput()
+                    if (tail.hasRemaining()) {
+                        outputBuffer = runAfterKaraoke(tail, ownedStart = true)
+                    }
                 }
             }
             return
@@ -162,7 +172,17 @@ class AudioFxChainProcessor(
             karaoke.queueInput(cur)
             cur = karaoke.getOutput()
             owned = true
+            if (!cur.hasRemaining()) {
+                return EMPTY_BUFFER
+            }
         }
+        return runAfterKaraoke(cur, owned)
+
+    }
+
+    private fun runAfterKaraoke(start: ByteBuffer, ownedStart: Boolean): ByteBuffer {
+        var cur = start
+        var owned = ownedStart
         if ((activeMask and BitSilence) != 0 && !silence.canBypass()) {
             silence.inspect(cur)
         }
@@ -218,7 +238,10 @@ class AudioFxChainProcessor(
     }
 
     override fun isEnded(): Boolean =
-        inputEnded && ((activeMask and BitEq) == 0 || eq.isEnded()) && outputBuffer === EMPTY_BUFFER
+        inputEnded &&
+            ((activeMask and BitEq) == 0 || eq.isEnded()) &&
+            ((activeMask and BitKaraoke) == 0 || karaoke.canBypass() || karaoke.isEnded()) &&
+            outputBuffer === EMPTY_BUFFER
 
     @Deprecated("Deprecated in Java")
     override fun flush() {
