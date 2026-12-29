@@ -941,6 +941,13 @@ class MusicService :
 
     // counts each youtube song people really listen to as a play on youtube, unless app behaviour turns it off
     private val playReporter by lazy { YouTubePlayReporter({ scope }, { player.currentPosition }) }
+    private val sponsorBlock by lazy { SponsorBlockManager { streamHttpClient } }
+    private var sponsorBlockJob: Job? = null
+    private var sponsorBlockWatcherJob: Job? = null
+    private var sponsorBlockMediaId: String? = null
+    @Volatile
+    private var sponsorBlockSegments: List<SponsorBlockManager.Segment> = emptyList()
+    private val sponsorBlockSkippedKeys = HashSet<String>()
 
     val automixItems = MutableStateFlow<List<MediaItem>>(emptyList())
     val queueMoodChips = MutableStateFlow<List<com.mochyy.mochymusic.module.catalog.QueueChip>>(emptyList())
@@ -3643,6 +3650,114 @@ class MusicService :
         )
     }
 
+    private fun loadSponsorBlockFor(mediaItem: MediaItem?) {
+        val mediaId = mediaItem?.mediaId
+        sponsorBlockJob?.cancel()
+        sponsorBlockJob = null
+        sponsorBlockWatcherJob?.cancel()
+        sponsorBlockWatcherJob = null
+        sponsorBlockSegments = emptyList()
+        sponsorBlockSkippedKeys.clear()
+        sponsorBlockMediaId = mediaId
+
+        if (mediaId == null || mediaId.startsWith("LOCAL_")) return
+        if (com.mochyy.mochymusic.utils.OfflineMode.isOn) return
+        val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId)
+        if (videoId == null) {
+            sbDebug("SB: brak YT ID ($mediaId)", mediaId)
+            return
+        }
+        val src = resolvedSourceIds[mediaId]
+        if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
+            sbDebug("SB: inne źródło ($src)", mediaId)
+            return
+        }
+        if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
+            sbDebug("SB: tryb Studio aktywny", mediaId)
+            return
+        }
+
+        sponsorBlockJob = scope.launch {
+            val result = sponsorBlock.getSegments(videoId)
+            if (sponsorBlockMediaId != mediaId) return@launch
+            val currentSrc = resolvedSourceIds[mediaId]
+            if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
+                sbDebug("SB: przełączono na $currentSrc", mediaId)
+                return@launch
+            }
+            if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
+                sbDebug("SB: przełączono na Studio", mediaId)
+                return@launch
+            }
+            if (result.error != null) {
+                sbDebug("SB: błąd ${result.error}", mediaId)
+                return@launch
+            }
+            if (result.segments.isEmpty()) {
+                sbDebug("SB: 0 seg. (HTTP ${result.code}, id=$videoId)", mediaId)
+                return@launch
+            }
+            sbDebug("SB: znaleziono ${result.segments.size} seg. (id=$videoId)", mediaId)
+            sponsorBlockSegments = result.segments
+            startSponsorBlockWatcher()
+        }
+    }
+
+    private fun sbDebug(msg: String, mediaId: String? = null) {
+        com.mochyy.mochymusic.utils.PlaybackLogManager.log(
+            com.mochyy.mochymusic.utils.PlaybackLogLevel.INFO,
+            msg,
+            mediaId,
+        )
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this@MusicService, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun startSponsorBlockWatcher() {
+        if (sponsorBlockWatcherJob?.isActive == true) return
+        sponsorBlockWatcherJob = scope.launch {
+            while (isActive) {
+                isPlayingFlow.first { it }
+                val segments = sponsorBlockSegments
+                if (segments.isEmpty()) break
+                val activePlayer = player
+                val activeId = activePlayer.currentMediaItem?.mediaId
+                val activeSrc = activeId?.let { resolvedSourceIds[it] }
+                val isYouTubeAudio = activeId != null &&
+                    (activeSrc == null || activeSrc == com.mochyy.mochymusic.modules.SourceModules.YouTubeId) &&
+                    !(studioForVideos && !studioIds[activeId].isNullOrEmpty())
+                if (isYouTubeAudio &&
+                    activeId == sponsorBlockMediaId &&
+                    !roomMode.value &&
+                    !isCrossfading &&
+                    !crossmixMixing.value &&
+                    castConnectionHandler?.isCasting?.value != true
+                ) {
+                    val pos = activePlayer.currentPosition
+                    val dur = activePlayer.duration
+                    if (dur != C.TIME_UNSET && dur > 0L) {
+                        val hit = segments.firstOrNull { seg ->
+                            seg.key !in sponsorBlockSkippedKeys &&
+                                pos >= seg.startMs &&
+                                pos < seg.endMs - 500L
+                        }
+                        if (hit != null) {
+                            sponsorBlockSkippedKeys.add(hit.key)
+                            val target = hit.endMs.coerceAtMost((dur - 200L).coerceAtLeast(0L))
+                            if (target > pos + 300L) {
+                                activePlayer.seekTo(target)
+                                sbDebug("SponsorBlock: pominięto ${hit.label}", activeId)
+                            }
+                        }
+                    }
+                }
+                delay(300L)
+            }
+            sponsorBlockWatcherJob = null
+        }
+    }
+
     private var previousMediaItemIndex = C.INDEX_UNSET
 
     override fun onMediaItemTransition(
@@ -3685,6 +3800,7 @@ class MusicService :
 
         mediaItem?.mediaId?.let { announceStreamSource(it) }
         mediaItem?.mediaId?.let { announceMusicVideoAudio(it) }
+        loadSponsorBlockFor(mediaItem)
 
         setupLoudnessEnhancer()
         updateEightDReverb(audioLab.eightD.value)
@@ -3770,6 +3886,9 @@ class MusicService :
             }
             scheduleCrossfade()
             player.currentMediaItem?.mediaId?.let { maybeStartQualityUpgrade(it) }
+            player.currentMediaItem?.let { item ->
+                if (sponsorBlockMediaId != item.mediaId) loadSponsorBlockFor(item)
+            }
         }
 
         if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
@@ -5465,6 +5584,10 @@ class MusicService :
         if (audioAnalysisInit) audioAnalysis.release()
         if (videoAudioSyncInit) videoAudioSync.release()
         if (lyricsAutoSyncInit) lyricsAutoSync.release()
+        sponsorBlockJob?.cancel()
+        sponsorBlockJob = null
+        sponsorBlockWatcherJob?.cancel()
+        sponsorBlockWatcherJob = null
         playReporter.release()
         scope.cancel()
 
