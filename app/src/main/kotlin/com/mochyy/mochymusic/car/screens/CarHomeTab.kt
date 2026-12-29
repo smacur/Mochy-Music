@@ -50,7 +50,7 @@ internal class CarHomeTab(app: CarApp) : CarDataTab<CarHomeTab.Data>(app, "home"
         if (data.picks.isEmpty() && data.shelves.isEmpty()) {
             template.addSection(RowSection.Builder().setNoItemsMessage(app.string(R.string.car_home_empty)).build())
         }
-        return template.addAction(app.playerButton()).build()
+        return template.addAction(app.searchButton()).addAction(app.playerButton()).build()
     }
 
     override fun loadingTemplate(): Template = SectionedItemTemplate.Builder().setLoading(true).build()

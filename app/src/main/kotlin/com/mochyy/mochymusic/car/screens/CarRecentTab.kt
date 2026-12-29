@@ -53,7 +53,7 @@ internal class CarRecentTab(app: CarApp) : CarDataTab<CarRecentTab.Data>(app, "r
                 .setNoItemsMessage(app.string(R.string.car_recent_empty))
                 .build(),
         )
-        return template.addAction(app.playerButton()).build()
+        return template.addAction(app.searchButton()).addAction(app.playerButton()).build()
     }
 
     override fun loadingTemplate(): Template = SectionedItemTemplate.Builder().setLoading(true).build()

@@ -47,7 +47,7 @@ internal class CarLibraryTab(app: CarApp) : CarDataTab<CarLibraryTab.Data>(app, 
         )
         return SectionedItemTemplate.Builder()
             .addSection(RowSection.Builder().setItems(rows).build())
-            .addAction(app.playerButton())
+            .addAction(app.searchButton()).addAction(app.playerButton())
             .build()
     }
 
