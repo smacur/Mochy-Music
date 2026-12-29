@@ -1,5 +1,3 @@
-// CarSearchScreen.kt
-
 package com.mochyy.mochymusic.car.screens
 
 import androidx.car.app.Screen
@@ -32,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 // keyboard search screen for Android Auto (searches library + YouTube Music)
 @UnstableApi
@@ -51,6 +50,7 @@ class CarSearchScreen(private val app: CarApp) : Screen(app.carContext) {
         val failed: Boolean,
     )
 
+    private var activeQuery: String = ""
     private var loaded: Loaded? = null
     private var loading = false
     private var showKeyboard = true
@@ -58,35 +58,71 @@ class CarSearchScreen(private val app: CarApp) : Screen(app.carContext) {
 
     private val callback = object : SearchTemplate.SearchCallback {
         override fun onSearchTextChanged(searchText: String) {
-            scheduleSearch(searchText, debounceMs = 500L, hideKeyboardAfter = false)
+            scheduleSearch(searchText, debounceMs = 500L, isSubmit = false)
         }
 
         override fun onSearchSubmitted(searchTerm: String) {
-            scheduleSearch(searchTerm, debounceMs = 0L, hideKeyboardAfter = true)
+            scheduleSearch(searchTerm, debounceMs = 0L, isSubmit = true)
         }
     }
 
-    private fun scheduleSearch(rawQuery: String, debounceMs: Long, hideKeyboardAfter: Boolean) {
+    private fun scheduleSearch(rawQuery: String, debounceMs: Long, isSubmit: Boolean) {
         val query = rawQuery.trim()
-        searchJob?.cancel()
+
         if (query.isEmpty()) {
+            searchJob?.cancel()
+            searchJob = null
+            // Avoid infinite invalidate() loop when Android Auto echoes empty text on open/refresh
+            val needsReset = activeQuery.isNotEmpty() || loading || loaded != null || !showKeyboard
+            activeQuery = ""
             loading = false
             loaded = null
             showKeyboard = true
-            invalidate()
+            if (needsReset) invalidate()
             return
         }
-        if (debounceMs > 0L && query.length < 2) return
-        if (hideKeyboardAfter) showKeyboard = false
+
+        // Ignore duplicate callbacks echoed back by Android Auto after template refresh
+        if (!isSubmit && query == activeQuery) return
+
+        // If user pressed Submit for the same query that is already loaded or in flight, don't restart it
+        val currentLoaded = loaded
+        if (isSubmit && query == activeQuery) {
+            if (loading) {
+                showKeyboard = false
+                return
+            }
+            if (currentLoaded != null && currentLoaded.query == query && !currentLoaded.failed) {
+                if (showKeyboard) {
+                    showKeyboard = false
+                    invalidate()
+                }
+                return
+            }
+        }
+
+        searchJob?.cancel()
+        activeQuery = query
+
+        if (!isSubmit && query.length < 2) return
+        if (isSubmit) showKeyboard = false
 
         searchJob = lifecycleScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
             loading = true
             invalidate()
             loaded = try {
-                val hits = performSearch(query).take(app.listLimit)
-                val covers = app.images.covers(hits.map { it.thumbnail })
-                Loaded(query = query, hits = hits, covers = covers, failed = false)
+                val hits = withTimeoutOrNull(12_000L) {
+                    performSearch(query).take(app.listLimit)
+                }
+                if (hits == null) {
+                    Loaded(query = query, hits = emptyList(), covers = emptyList(), failed = true)
+                } else {
+                    val covers = withTimeoutOrNull(6_000L) {
+                        app.images.covers(hits.map { it.thumbnail })
+                    }.orEmpty()
+                    Loaded(query = query, hits = hits, covers = covers, failed = false)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -176,6 +212,9 @@ class CarSearchScreen(private val app: CarApp) : Screen(app.carContext) {
             .setHeaderAction(Action.BACK)
             .setSearchHint("Szukaj piosenki lub wykonawcy")
             .setShowKeyboardByDefault(showKeyboard)
+            .apply {
+                if (activeQuery.isNotEmpty()) setInitialSearchText(activeQuery)
+            }
 
         if (loading) {
             return builder.setLoading(true).build()
@@ -196,8 +235,10 @@ class CarSearchScreen(private val app: CarApp) : Screen(app.carContext) {
             data.hits.forEachIndexed { index, hit ->
                 val row = Row.Builder()
                     .setTitle(hit.title.ifBlank { "–" })
-                    .apply { if (hit.subtitle.isNotBlank()) addText(hit.subtitle) }
-                    .setImage(data.covers[index], Row.IMAGE_TYPE_LARGE)
+                    .apply {
+                        if (hit.subtitle.isNotBlank()) addText(hit.subtitle)
+                        data.covers.getOrNull(index)?.let { setImage(it, Row.IMAGE_TYPE_LARGE) }
+                    }
                     .setOnClickListener {
                         app.play(
                             ListQueue(
