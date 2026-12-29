@@ -26,21 +26,12 @@ import kotlin.math.sqrt
 
 private const val KARAOKE_TAG = "KaraokeAudio"
 
-// Shared ONNX Runtime session & inference workspace so multiple ExoPlayer instances
-// (primary, crossmix secondary, quality upgrader) never load duplicate 50+ MB models
-// or fight over CPU cores.
 internal object KaraokeOnnxRuntime {
     private val loadLock = Any()
     private val loading = AtomicBoolean(false)
     @Volatile private var loadFailed = false
     @Volatile var shared: SharedMdxEngine? = null
         private set
-
-    // Adaptive overlap level (exact Hann^2 COLA for both levels):
-    //   0 -> 4x overlap (hop=1920 for nFft=7680 -> 10.04s @48kHz per ONNX call)
-    //   1 -> 3x overlap (hop=2560 for nFft=7680 -> 13.44s @48kHz per ONNX call)
-    // Switches live mid-song at chunk boundary if thermal throttling pushes RTF > 0.65.
-    @Volatile var preferredStepLevel: Int = 0
 
     private val loaderExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "karaoke-model-loader").apply {
@@ -49,7 +40,6 @@ internal object KaraokeOnnxRuntime {
         }
     }
 
-    // Background priority (below Compose UI and AudioTrack) so UI stays 120 Hz smooth.
     val workerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "karaoke-ai-worker").apply {
             isDaemon = true
@@ -71,11 +61,9 @@ internal object KaraokeOnnxRuntime {
                 }
                 val env = OrtEnvironment.getEnvironment()
                 val cores = Runtime.getRuntime().availableProcessors()
-                // Pure MLAS ARM64 NEON/DotProd CPU EP with a single unified threadpool:
-                // avoids XNNPACK's NCHW<->NHWC layout transposes around ConvTranspose/InstanceNorm
-                // and avoids dual-threadpool contention that triggers SIOP thermal throttling.
+                // 3 threads on 8-core SoCs keeps work on big cores and reduces thermal throttling
                 val threads = when {
-                    cores >= 8 -> 4
+                    cores >= 8 -> 3
                     cores >= 6 -> 3
                     else -> 2
                 }
@@ -86,7 +74,6 @@ internal object KaraokeOnnxRuntime {
                     setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
                     setMemoryPatternOptimization(true)
                     setCPUArenaAllocator(true)
-                    // Disable busy-spinning so threads sleep between ops instead of heating up SoC
                     runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
                     runCatching { addConfigEntry("session.inter_op.allow_spinning", "0") }
                     runCatching { addConfigEntry("session.set_denormal_as_zero", "1") }
@@ -99,7 +86,7 @@ internal object KaraokeOnnxRuntime {
                 }
                 Timber.tag(KARAOKE_TAG).i(
                     "Karaoke ONNX ready (MLAS CPU, $threads threads): input=${engine.inputName}, " +
-                        "dimF=${engine.dimF}, dimT=${engine.dimT}, nFft=${engine.nFft}"
+                        "dimF=${engine.dimF}, dimT=${engine.dimT}, nFft=${engine.nFft}, hop=${engine.hop}"
                 )
             } catch (e: Throwable) {
                 loadFailed = true
@@ -115,28 +102,10 @@ internal object KaraokeOnnxRuntime {
             shared?.close()
             shared = null
             loadFailed = false
-            preferredStepLevel = 0
-        }
-    }
-
-    fun reportChunkTiming(elapsedMs: Long, stepSamples: Int, sampleRate: Int, usedStepLevel: Int) {
-        if (sampleRate <= 0 || stepSamples <= 0) return
-        val audioMs = (stepSamples * 1000L) / sampleRate
-        val rtf = if (audioMs > 0L) elapsedMs.toFloat() / audioMs.toFloat() else 0f
-        if (rtf > 0.65f && usedStepLevel == 0 && preferredStepLevel == 0) {
-            preferredStepLevel = 1
-            Timber.tag(KARAOKE_TAG).i(
-                "Karaoke live-tuned overlap 4x -> 3x mid-song (elapsed=${elapsedMs}ms for ${audioMs}ms audio)"
-            )
         }
     }
 }
 
-// Per-player streaming AI Karaoke audio processor:
-// - Exact 1:1 input/output pacing after banking a 3-chunk (~30-40s) lookahead cushion, fixing
-//   buffer exhaustion during sustained playback (even on 20 ms Opus frames).
-// - Live mid-song adaptive overlap switching (4x -> 3x COLA) with zero sample loss or clicks.
-// - Compact 16-bit ShortArray chunk storage (50% less RAM & GC pressure).
 @UnstableApi
 class KaraokeAudioProcessor(
     private val context: Context,
@@ -149,19 +118,14 @@ class KaraokeAudioProcessor(
     private var inputEnded = false
     private var eosDispatched = false
 
-    // Streaming AI state
     private val generation = AtomicInteger(0)
     private val pendingJobs = AtomicInteger(0)
     private val readyQueue = LinkedBlockingQueue<KaraokeReadyChunk>()
     private var currentReady: KaraokeReadyChunk? = null
     private var currentReadyPos = 0
 
-    // Per-stream overlap tail (owned exclusively by workerExecutor for active generation)
     private val overlapTail = KaraokeOverlapTail(FADE_SAMPLES)
 
-    // Active chunk geometry (can switch seamlessly at any chunk boundary mid-song)
-    private var activeStepLevel = 0
-    private var activeHop = 1920
     private var activeChunkSize = 0
     private var activeStep = 0
     private var aiInL = FloatArray(0)
@@ -170,10 +134,8 @@ class KaraokeAudioProcessor(
     private var aiSubmittedChunks = 0
     private var aiActive = false
 
-    // Smooth vocal gain ramp to avoid zipper noise when dragging slider
     private var smoothedVocalGain = 0.15f
 
-    // Fallback 4th-order Butterworth LP (140 Hz) + HP (7000 Hz) for Mid channel
     private val lp1 = KaraokeBiquad()
     private val lp2 = KaraokeBiquad()
     private val hp1 = KaraokeBiquad()
@@ -190,13 +152,11 @@ class KaraokeAudioProcessor(
         return false
     }
 
-    // Pause MediaCodec ingestion once 4 chunks (~40-50s) are queued/ready in the AI pipeline.
     fun isBackpressured(): Boolean {
         if (!aiActive || inputEnded || KaraokeOnnxRuntime.shared == null) return false
         return pendingJobs.get() + readyQueue.size >= MAX_IN_FLIGHT_CHUNKS
     }
 
-    // Non-blocking ~21ms drain called by AudioFxChainProcessor while backpressured.
     fun drainReadyOutput(): ByteBuffer {
         if (outputFormat == AudioFormat.NOT_SET) return AudioProcessor.EMPTY_BUFFER
         val bytesPerFrame = if (inputFormat.encoding == C.ENCODING_PCM_FLOAT) 8 else 4
@@ -245,21 +205,14 @@ class KaraokeAudioProcessor(
         val bytesPerFrame = if (inputFormat.encoding == C.ENCODING_PCM_FLOAT) 8 else 4
         val inputFrames = remaining / bytesPerFrame
 
-        // 1. Ingest incoming PCM into chunk accumulator
         if (inputFrames > 0) {
             ingestFrames(inputBuffer, inputFrames, eng)
         }
 
-        // 2. Submit final partial chunk on EOS
         if (inputEnded && !eosDispatched) {
             dispatchEosChunk(eng)
         }
 
-        // 3. Emit output frames with exact rate matching (zero cushion drain bug!):
-        //    - While in-flight chunks < TARGET_CUSHION_CHUNKS (3 = ~30-40s ahead), emit small
-        //      256-frame slices so ExoPlayer rapidly decodes & feeds chunks #1..#3 while SoC is cool.
-        //    - Once cushion >= 3 chunks, emit EXACTLY inputFrames (1:1 pacing: 960 in -> 960 out)
-        //      so the lookahead cushion stays rock-solid for the entire song!
         val inFlight = pendingJobs.get() + readyQueue.size
         val targetEmit = when {
             inputEnded -> EOS_DRAIN_SLICE_FRAMES
@@ -277,39 +230,25 @@ class KaraokeAudioProcessor(
 
     private fun initAiStream(eng: SharedMdxEngine) {
         resetAiStreamState()
-        applyStepLevel(eng, KaraokeOnnxRuntime.preferredStepLevel, preserveSamples = 0)
+        val newChunkSize = eng.chunkSize
+        activeChunkSize = newChunkSize
+        activeStep = newChunkSize - 2 * MARGIN_SAMPLES
+        if (aiInL.size < newChunkSize) {
+            aiInL = FloatArray(newChunkSize)
+            aiInR = FloatArray(newChunkSize)
+        }
         aiActive = true
         smoothedVocalGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
-    }
-
-    private fun applyStepLevel(eng: SharedMdxEngine, stepLevel: Int, preserveSamples: Int) {
-        val newHop = eng.resolveHop(stepLevel)
-        val newChunkSize = newHop * (eng.dimT - 1)
-        val newStep = newChunkSize - 2 * MARGIN_SAMPLES
-        activeStepLevel = stepLevel
-        activeHop = newHop
-        activeChunkSize = newChunkSize
-        activeStep = newStep
-        if (aiInL.size < newChunkSize) {
-            val nextL = FloatArray(newChunkSize)
-            val nextR = FloatArray(newChunkSize)
-            if (preserveSamples > 0) {
-                System.arraycopy(aiInL, 0, nextL, 0, preserveSamples)
-                System.arraycopy(aiInR, 0, nextR, 0, preserveSamples)
-            }
-            aiInL = nextL
-            aiInR = nextR
-        }
     }
 
     private fun ingestFrames(inputBuffer: ByteBuffer, inputFrames: Int, eng: SharedMdxEngine) {
         val isFloat = inputFormat.encoding == C.ENCODING_PCM_FLOAT
         val keep = 2 * MARGIN_SAMPLES
+        val chunkSize = activeChunkSize
+        val step = activeStep
 
         var remainingFrames = inputFrames
         while (remainingFrames > 0) {
-            val chunkSize = activeChunkSize
-            val step = activeStep
             val take = min(remainingFrames, chunkSize - aiInCount)
             if (isFloat) {
                 for (i in 0 until take) {
@@ -334,19 +273,11 @@ class KaraokeAudioProcessor(
                     chunkR = chunkR,
                     validLen = chunkSize,
                     isEos = false,
-                    usedHop = activeHop,
                     usedStep = step,
-                    usedStepLevel = activeStepLevel,
                 )
                 System.arraycopy(aiInL, step, aiInL, 0, keep)
                 System.arraycopy(aiInR, step, aiInR, 0, keep)
                 aiInCount = keep
-
-                // Seamlessly apply mid-song adaptive overlap change at chunk boundary
-                val desiredLevel = KaraokeOnnxRuntime.preferredStepLevel
-                if (desiredLevel != activeStepLevel) {
-                    applyStepLevel(eng, desiredLevel, preserveSamples = keep)
-                }
             }
         }
     }
@@ -366,9 +297,7 @@ class KaraokeAudioProcessor(
                 chunkR = chunkR,
                 validLen = aiInCount,
                 isEos = true,
-                usedHop = activeHop,
                 usedStep = activeStep,
-                usedStepLevel = activeStepLevel,
             )
             aiInCount = 0
         }
@@ -380,36 +309,27 @@ class KaraokeAudioProcessor(
         chunkR: FloatArray,
         validLen: Int,
         isEos: Boolean,
-        usedHop: Int,
         usedStep: Int,
-        usedStepLevel: Int,
     ) {
         val gen = generation.get()
         val idx = aiSubmittedChunks++
-        val sampleRate = inputFormat.sampleRate
         pendingJobs.incrementAndGet()
 
         KaraokeOnnxRuntime.workerExecutor.execute {
             try {
                 if (gen != generation.get()) return@execute
-                val tStart = System.nanoTime()
                 val ready = eng.processChunk(
                     chunkL = chunkL,
                     chunkR = chunkR,
                     validLen = validLen,
                     chunkIdx = idx,
                     isEos = isEos,
-                    hop = usedHop,
                     margin = MARGIN_SAMPLES,
                     fade = FADE_SAMPLES,
                     tail = overlapTail,
                     isCancelled = { gen != generation.get() },
                 )
-                val elapsedMs = (System.nanoTime() - tStart) / 1_000_000L
                 if (ready != null && ready.length > 0 && gen == generation.get()) {
-                    if (!isEos) {
-                        KaraokeOnnxRuntime.reportChunkTiming(elapsedMs, usedStep, sampleRate, usedStepLevel)
-                    }
                     readyQueue.offer(ready)
                 }
             } catch (e: Throwable) {
@@ -426,12 +346,13 @@ class KaraokeAudioProcessor(
                         val mr = ShortArray(passthroughLen)
                         val copyLen = min(passthroughLen, (chunkL.size - start).coerceAtLeast(0))
                         for (i in 0 until copyLen) {
-                            ml[i] = (chunkL[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            mr[i] = (chunkR[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            val sL = (chunkL[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            val sR = (chunkR[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            ml[i] = sL
+                            mr[i] = sR
                         }
-                        readyQueue.offer(
-                            KaraokeReadyChunk(ml, mr, ShortArray(passthroughLen), ShortArray(passthroughLen))
-                        )
+                        // Pass original as both mix and instrumental so music never drops out
+                        readyQueue.offer(KaraokeReadyChunk(ml, mr, ml, mr))
                     }
                 }
             } finally {
@@ -456,8 +377,7 @@ class KaraokeAudioProcessor(
 
         val isFloat = inputFormat.encoding == C.ENCODING_PCM_FLOAT
         val targetGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
-        val invMix = 1f / 32767f
-        val invVoc = 1f / 16383f
+        val inv16 = 1f / 32767f
         var written = 0
 
         while (written < maxFrames) {
@@ -477,17 +397,17 @@ class KaraokeAudioProcessor(
             val take = min(maxFrames - written, avail)
             val mL = cur.mixL
             val mR = cur.mixR
-            val vL = cur.vocL
-            val vR = cur.vocR
+            val iL = cur.instL
+            val iR = cur.instR
             var pos = currentReadyPos
             var g = smoothedVocalGain
 
             if (isFloat) {
                 for (i in 0 until take) {
                     g += (targetGain - g) * 0.002f
-                    val remove = 1f - g
-                    val oL = (mL[pos] * invMix - vL[pos] * invVoc * remove).coerceIn(-1f, 1f)
-                    val oR = (mR[pos] * invMix - vR[pos] * invVoc * remove).coerceIn(-1f, 1f)
+                    val invG = 1f - g
+                    val oL = ((iL[pos] * invG + mL[pos] * g) * inv16).coerceIn(-1f, 1f)
+                    val oR = ((iR[pos] * invG + mR[pos] * g) * inv16).coerceIn(-1f, 1f)
                     buffer.putFloat(oL)
                     buffer.putFloat(oR)
                     pos++
@@ -495,9 +415,9 @@ class KaraokeAudioProcessor(
             } else {
                 for (i in 0 until take) {
                     g += (targetGain - g) * 0.002f
-                    val remove = 1f - g
-                    val oL = ((mL[pos] * invMix - vL[pos] * invVoc * remove).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                    val oR = ((mR[pos] * invMix - vR[pos] * invVoc * remove).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    val invG = 1f - g
+                    val oL = (iL[pos] * invG + mL[pos] * g).toInt().coerceIn(-32768, 32767).toShort()
+                    val oR = (iR[pos] * invG + mR[pos] * g).toInt().coerceIn(-32768, 32767).toShort()
                     buffer.putShort(oL)
                     buffer.putShort(oR)
                     pos++
@@ -518,8 +438,6 @@ class KaraokeAudioProcessor(
         }
         return written
     }
-
-    // --- Upgraded 4th-order DSP fallback (only while model is not downloaded or initializing) ---
 
     private fun processFallback(inputBuffer: ByteBuffer, remaining: Int) {
         if (buffer.capacity() < remaining) {
@@ -639,23 +557,22 @@ class KaraokeAudioProcessor(
     }
 
     private companion object {
-        const val MARGIN_SAMPLES = 3840
-        const val FADE_SAMPLES = 2048
+        const val MARGIN_SAMPLES = 2048
+        const val FADE_SAMPLES = 1024
         const val TARGET_CUSHION_CHUNKS = 3
-        const val MAX_IN_FLIGHT_CHUNKS = 4
+        const val MAX_IN_FLIGHT_CHUNKS = 5
         const val DRAIN_SLICE_FRAMES = 1024
         const val EOS_DRAIN_SLICE_FRAMES = 2048
         const val FAST_INGEST_EMIT_FRAMES = 256
     }
 }
 
-// Compact 16-bit chunk storage (50% less RAM & GC than FloatArray):
-// mixL/mixR stored at full scale (32767f -> [-1, +1]), vocL/vocR at half scale (16383f -> [-2, +2])
+// Stores original mix and separated instrumental at full 16-bit scale
 internal class KaraokeReadyChunk(
     val mixL: ShortArray,
     val mixR: ShortArray,
-    val vocL: ShortArray,
-    val vocR: ShortArray,
+    val instL: ShortArray,
+    val instR: ShortArray,
 ) {
     val length: Int get() = mixL.size
 }
@@ -663,14 +580,14 @@ internal class KaraokeReadyChunk(
 internal class KaraokeOverlapTail(fade: Int) {
     val mixL = FloatArray(fade)
     val mixR = FloatArray(fade)
-    val vocL = FloatArray(fade)
-    val vocR = FloatArray(fade)
+    val instL = FloatArray(fade)
+    val instR = FloatArray(fade)
 
     fun clear() {
         mixL.fill(0f)
         mixR.fill(0f)
-        vocL.fill(0f)
-        vocR.fill(0f)
+        instL.fill(0f)
+        instR.fill(0f)
     }
 }
 
@@ -715,7 +632,7 @@ private class KaraokeBiquad {
     }
 }
 
-// Shared UVR-MDX-NET ONNX inference engine with factored Radix-3x5x512 FFT & COLA overlap-add
+// Shared UVR-MDX-NET ONNX inference engine with native hop=1024 and Radix-3x5x512 FFT
 internal class SharedMdxEngine(
     private val env: OrtEnvironment,
     private val session: OrtSession,
@@ -727,29 +644,27 @@ internal class SharedMdxEngine(
     val dimF: Int
     val dimT: Int
     val nFft: Int
+    val hop: Int = 1024
+    val chunkSize: Int
     private val pad: Int
+    private val totalPadLen: Int
     private val window: FloatArray
+    private val invWsum: FloatArray
     private val fft: FastMixedRadixFft
 
-    // Reusable inference buffers (guarded by inferLock)
     private val planeSize: Int
     private val inArr: FloatArray
     private val outArr: FloatArray
     private val inDirectBuf: FloatBuffer
     private val zRe: FloatArray
     private val zIm: FloatArray
+    private val accL: FloatArray
+    private val accR: FloatArray
+    private val instL: FloatArray
+    private val instR: FloatArray
 
-    // Dynamic buffers sized to active hop
-    private var cachedHop = -1
-    private var cachedChunkSize = 0
-    private var cachedTotalPadLen = 0
-    private var invWsum = FloatArray(0)
-    private var accL = FloatArray(0)
-    private var accR = FloatArray(0)
-    private var stemL = FloatArray(0)
-    private var stemR = FloatArray(0)
-
-    private var modelOutputsVocals = true
+    // UVR_MDXNET_KARA_2 outputs INSTRUMENTAL by default (verified via sub-bass energy)
+    private var modelOutputsVocals = false
     private var polarityLocked = false
     private val compensate = 1.035f
 
@@ -765,8 +680,22 @@ internal class SharedMdxEngine(
             else -> (dimF * 2).coerceAtLeast(4096)
         }
         pad = nFft / 2
+        chunkSize = hop * (dimT - 1)
+        totalPadLen = chunkSize + 2 * pad
         window = FloatArray(nFft) { n ->
             (0.5 * (1.0 - cos(2.0 * PI * n / nFft))).toFloat()
+        }
+        val wsum = DoubleArray(totalPadLen)
+        for (t in 0 until dimT) {
+            val s = t * hop
+            for (n in 0 until nFft) {
+                val wv = window[n].toDouble()
+                wsum[s + n] += wv * wv
+            }
+        }
+        invWsum = FloatArray(chunkSize) { i ->
+            val d = wsum[pad + i]
+            if (d > 1e-8) (1.0 / d).toFloat() else 0f
         }
         fft = FastMixedRadixFft(nFft)
         planeSize = dimF * dimT
@@ -777,37 +706,10 @@ internal class SharedMdxEngine(
             .asFloatBuffer()
         zRe = FloatArray(nFft)
         zIm = FloatArray(nFft)
-    }
-
-    fun resolveHop(stepLevel: Int): Int {
-        return when (nFft) {
-            7680 -> if (stepLevel >= 1) 2560 else 1920
-            6144 -> if (stepLevel >= 1) 2048 else 1536
-            else -> 1024
-        }
-    }
-
-    private fun ensureHopBuffers(hop: Int) {
-        if (cachedHop == hop) return
-        cachedHop = hop
-        cachedChunkSize = hop * (dimT - 1)
-        cachedTotalPadLen = cachedChunkSize + 2 * pad
-        val wsum = DoubleArray(cachedTotalPadLen)
-        for (t in 0 until dimT) {
-            val s = t * hop
-            for (n in 0 until nFft) {
-                val wv = window[n].toDouble()
-                wsum[s + n] += wv * wv
-            }
-        }
-        invWsum = FloatArray(cachedChunkSize) { i ->
-            val d = wsum[pad + i]
-            if (d > 1e-8) (1.0 / d).toFloat() else 0f
-        }
-        accL = FloatArray(cachedTotalPadLen)
-        accR = FloatArray(cachedTotalPadLen)
-        stemL = FloatArray(cachedChunkSize)
-        stemR = FloatArray(cachedChunkSize)
+        accL = FloatArray(totalPadLen)
+        accR = FloatArray(totalPadLen)
+        instL = FloatArray(chunkSize)
+        instR = FloatArray(chunkSize)
     }
 
     fun processChunk(
@@ -816,15 +718,12 @@ internal class SharedMdxEngine(
         validLen: Int,
         chunkIdx: Int,
         isEos: Boolean,
-        hop: Int,
         margin: Int,
         fade: Int,
         tail: KaraokeOverlapTail,
         isCancelled: () -> Boolean,
     ): KaraokeReadyChunk? = synchronized(inferLock) {
         if (closed || isCancelled()) return null
-        ensureHopBuffers(hop)
-        val chunkSize = cachedChunkSize
         if (chunkL.size != chunkSize || chunkR.size != chunkSize) return null
         if (chunkIdx == 0) tail.clear()
 
@@ -834,7 +733,7 @@ internal class SharedMdxEngine(
         val p2 = 2 * planeSize
         val p3 = 3 * planeSize
 
-        // 1. Fast forward stereo STFT (packed L + j*R -> 1 complex FFT per frame)
+        // 1. Forward stereo STFT (packed L + j*R)
         for (t in 0 until dimT) {
             val base = t * hop - pad
             for (i in 0 until nFft) {
@@ -875,7 +774,7 @@ internal class SharedMdxEngine(
         val tOnnx = System.nanoTime()
         if (closed || isCancelled()) return null
 
-        // 3. Auto-detect stem polarity (Vocals vs Instrumental) via sub-bass bins 5..18
+        // 3. Auto-verify stem polarity via sub-bass bins 5..18
         if (!polarityLocked) {
             var bassOut = 0.0
             var bassRes = 0.0
@@ -910,7 +809,7 @@ internal class SharedMdxEngine(
             }
         }
 
-        // 4. Fast inverse stereo STFT
+        // 4. Inverse stereo STFT
         accL.fill(0f)
         accR.fill(0f)
         val half = nFft / 2
@@ -942,17 +841,18 @@ internal class SharedMdxEngine(
             }
         }
 
+        // Compute instrumental directly
         if (modelOutputsVocals) {
             for (i in 0 until chunkSize) {
                 val scale = invWsum[i] * compensate
-                stemL[i] = accL[pad + i] * scale
-                stemR[i] = accR[pad + i] * scale
+                instL[i] = chunkL[i] - accL[pad + i] * scale
+                instR[i] = chunkR[i] - accR[pad + i] * scale
             }
         } else {
             for (i in 0 until chunkSize) {
                 val scale = invWsum[i] * compensate
-                stemL[i] = chunkL[i] - accL[pad + i] * scale
-                stemR[i] = chunkR[i] - accR[pad + i] * scale
+                instL[i] = accL[pad + i] * scale
+                instR[i] = accR[pad + i] * scale
             }
         }
 
@@ -963,19 +863,16 @@ internal class SharedMdxEngine(
                 "total=${(tEnd - t0) / 1_000_000L}ms"
         )
 
-        return buildReadyChunk(chunkL, chunkR, stemL, stemR, chunkSize, validLen, chunkIdx, isEos, margin, fade, tail)
+        return buildReadyChunk(chunkL, chunkR, instL, instR, validLen, chunkIdx, isEos, margin, fade, tail)
     }
 
-    private fun packMix(v: Float): Short = (v.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-
-    private fun packVoc(v: Float): Short = (v * 16383f).coerceIn(-32767f, 32767f).toInt().toShort()
+    private fun pack16(v: Float): Short = (v.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
 
     private fun buildReadyChunk(
         mixL: FloatArray,
         mixR: FloatArray,
-        vocL: FloatArray,
-        vocR: FloatArray,
-        chunkSize: Int,
+        instL: FloatArray,
+        instR: FloatArray,
         validLen: Int,
         chunkIdx: Int,
         isEos: Boolean,
@@ -987,21 +884,21 @@ internal class SharedMdxEngine(
             val emitLen = if (isEos) validLen else chunkSize - margin - fade
             val outML = ShortArray(emitLen)
             val outMR = ShortArray(emitLen)
-            val outVL = ShortArray(emitLen)
-            val outVR = ShortArray(emitLen)
+            val outIL = ShortArray(emitLen)
+            val outIR = ShortArray(emitLen)
             for (i in 0 until emitLen) {
-                outML[i] = packMix(mixL[i])
-                outMR[i] = packMix(mixR[i])
-                outVL[i] = packVoc(vocL[i])
-                outVR[i] = packVoc(vocR[i])
+                outML[i] = pack16(mixL[i])
+                outMR[i] = pack16(mixR[i])
+                outIL[i] = pack16(instL[i])
+                outIR[i] = pack16(instR[i])
             }
             if (!isEos) {
                 System.arraycopy(mixL, emitLen, tail.mixL, 0, fade)
                 System.arraycopy(mixR, emitLen, tail.mixR, 0, fade)
-                System.arraycopy(vocL, emitLen, tail.vocL, 0, fade)
-                System.arraycopy(vocR, emitLen, tail.vocR, 0, fade)
+                System.arraycopy(instL, emitLen, tail.instL, 0, fade)
+                System.arraycopy(instR, emitLen, tail.instR, 0, fade)
             }
-            return KaraokeReadyChunk(outML, outMR, outVL, outVR)
+            return KaraokeReadyChunk(outML, outMR, outIL, outIR)
         }
 
         val fadeStart = margin - fade
@@ -1014,37 +911,37 @@ internal class SharedMdxEngine(
 
         val outML = ShortArray(totalOut)
         val outMR = ShortArray(totalOut)
-        val outVL = ShortArray(totalOut)
-        val outVR = ShortArray(totalOut)
+        val outIL = ShortArray(totalOut)
+        val outIR = ShortArray(totalOut)
 
         val invFade = 1f / fade.toFloat()
         for (i in 0 until cfLen) {
             val wCur = i * invFade
             val wPrev = 1f - wCur
             val src = fadeStart + i
-            outML[i] = packMix(tail.mixL[i] * wPrev + mixL[src] * wCur)
-            outMR[i] = packMix(tail.mixR[i] * wPrev + mixR[src] * wCur)
-            outVL[i] = packVoc(tail.vocL[i] * wPrev + vocL[src] * wCur)
-            outVR[i] = packVoc(tail.vocR[i] * wPrev + vocR[src] * wCur)
+            outML[i] = pack16(tail.mixL[i] * wPrev + mixL[src] * wCur)
+            outMR[i] = pack16(tail.mixR[i] * wPrev + mixR[src] * wCur)
+            outIL[i] = pack16(tail.instL[i] * wPrev + instL[src] * wCur)
+            outIR[i] = pack16(tail.instR[i] * wPrev + instR[src] * wCur)
         }
 
         for (i in 0 until bodyLen) {
             val src = bodyStart + i
             val dst = cfLen + i
-            outML[dst] = packMix(mixL[src])
-            outMR[dst] = packMix(mixR[src])
-            outVL[dst] = packVoc(vocL[src])
-            outVR[dst] = packVoc(vocR[src])
+            outML[dst] = pack16(mixL[src])
+            outMR[dst] = pack16(mixR[src])
+            outIL[dst] = pack16(instL[src])
+            outIR[dst] = pack16(instR[src])
         }
 
         if (!isEos) {
             System.arraycopy(mixL, bodyEnd, tail.mixL, 0, fade)
             System.arraycopy(mixR, bodyEnd, tail.mixR, 0, fade)
-            System.arraycopy(vocL, bodyEnd, tail.vocL, 0, fade)
-            System.arraycopy(vocR, bodyEnd, tail.vocR, 0, fade)
+            System.arraycopy(instL, bodyEnd, tail.instL, 0, fade)
+            System.arraycopy(instR, bodyEnd, tail.instR, 0, fade)
         }
 
-        return KaraokeReadyChunk(outML, outMR, outVL, outVR)
+        return KaraokeReadyChunk(outML, outMR, outIL, outIR)
     }
 
     fun close() = synchronized(inferLock) {
@@ -1055,10 +952,6 @@ internal class SharedMdxEngine(
     }
 }
 
-// Allocation-free factored Cooley-Tukey FFT:
-// - N = 7680 = 3 * 5 * 512 (unrolled Radix-3 x Radix-5 + precomputed Radix-2 twiddles)
-// - N = 6144 = 3 * 2048 (unrolled Radix-3 + precomputed Radix-2 twiddles)
-// - N = power-of-2 (precomputed Radix-2 twiddles)
 private class FastMixedRadixFft(private val n: Int) {
     private val p: Int = n and -n
     private val m: Int = n / p
