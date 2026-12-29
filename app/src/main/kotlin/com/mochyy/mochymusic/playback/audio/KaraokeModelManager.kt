@@ -2,7 +2,10 @@ package com.mochyy.mochymusic.playback.audio
 
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,8 +52,16 @@ object KaraokeModelManager {
         data class Error(val message: String) : Status
     }
 
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _status = MutableStateFlow<Status>(Status.NotDownloaded)
     val status: StateFlow<Status> = _status.asStateFlow()
+
+    fun startDownload(context: Context) {
+        if (_status.value is Status.Downloading) return
+        val appContext = context.applicationContext
+        downloadScope.launch { downloadModel(appContext) }
+    }
 
     private val client by lazy {
         OkHttpClient.Builder()
@@ -136,10 +147,10 @@ object KaraokeModelManager {
                 runCatching { tmp.delete() }
                 refreshStatus(context)
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runCatching { tmp.delete() }
                 Timber.tag(TAG).e(e, "Failed to download karaoke model")
-                _status.value = Status.Error(e.message ?: "Błąd pobierania")
+                _status.value = Status.Error(e.message ?: e.javaClass.simpleName)
             }
         }
     }
