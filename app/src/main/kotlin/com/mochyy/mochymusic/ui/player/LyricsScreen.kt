@@ -27,7 +27,15 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicNone
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import com.mochyy.mochymusic.constants.KaraokeEnabledKey
+import com.mochyy.mochymusic.constants.KaraokeVocalLevelKey
+import com.mochyy.mochymusic.playback.audio.KaraokeState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -251,6 +259,9 @@ fun LyricsScreen(
     val isDraggingNow = remember { { sheetDraggingProvider?.invoke() ?: sheetDragging } }
     // hoisted once for the whole lyrics list so individual lyric rows don't each attach a preference collector
     val (romanizeAsMain) = rememberPreference(com.mochyy.mochymusic.constants.LyricsRomanizeAsMainKey, defaultValue = false)
+    val (karaokeEnabled, onKaraokeEnabledChange) = rememberPreference(KaraokeEnabledKey, defaultValue = false)
+    val (karaokeVocalLevel, onKaraokeVocalLevelChange) = rememberPreference(KaraokeVocalLevelKey, defaultValue = 0.15f)
+    var showKaraokeSlider by remember { mutableStateOf(false) }
 
     LaunchedEffect(mediaMetadata?.id) {
         mediaMetadata?.let(viewModel::ensureLyricsLoaded)
@@ -567,9 +578,71 @@ fun LyricsScreen(
                     .clickable { if (immersive) immersive = false else onClose() }
             )
 
-            Spacer(modifier = Modifier.width(18.dp))
+            Spacer(modifier = Modifier.weight(1f))
 
-            // no menu button up here, on the lyrics page the options button takes the chevron's slot next to the seek bar within reach of the thumb
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (karaokeEnabled) Color.White.copy(alpha = 0.24f)
+                        else Color.White.copy(alpha = 0.10f)
+                    )
+                    .clickable {
+                        val next = !karaokeEnabled
+                        onKaraokeEnabledChange(next)
+                        KaraokeState.update(next, karaokeVocalLevel)
+                        showKaraokeSlider = next
+                    },
+            ) {
+                Icon(
+                    imageVector = if (karaokeEnabled) Icons.Rounded.Mic else Icons.Rounded.MicNone,
+                    contentDescription = "Tryb Karaoke",
+                    tint = if (karaokeEnabled) Color.White else Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = karaokeEnabled && showKaraokeSlider) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LyricsHeaderArtX, vertical = 4.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.width(74.dp),
+                )
+                Slider(
+                    value = karaokeVocalLevel,
+                    onValueChange = { value ->
+                        onKaraokeVocalLevelChange(value)
+                        KaraokeState.update(karaokeEnabled, value)
+                    },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
 
         val listPadding = remember { LyricsListPadding() }
