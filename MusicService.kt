@@ -3664,16 +3664,16 @@ class MusicService :
         if (com.mochyy.mochymusic.utils.OfflineMode.isOn) return
         val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId)
         if (videoId == null) {
-            showBanner("SB debug: brak YT ID ($mediaId)")
+            sbDebug("SB: brak YT ID ($mediaId)", mediaId)
             return
         }
         val src = resolvedSourceIds[mediaId]
         if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
-            showBanner("SB debug: inne źródło ($src)")
+            sbDebug("SB: inne źródło ($src)", mediaId)
             return
         }
         if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
-            showBanner("SB debug: tryb Studio aktywny")
+            sbDebug("SB: tryb Studio aktywny", mediaId)
             return
         }
 
@@ -3682,24 +3682,35 @@ class MusicService :
             if (sponsorBlockMediaId != mediaId) return@launch
             val currentSrc = resolvedSourceIds[mediaId]
             if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
-                showBanner("SB debug: przełączono na $currentSrc")
+                sbDebug("SB: przełączono na $currentSrc", mediaId)
                 return@launch
             }
             if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
-                showBanner("SB debug: przełączono na Studio")
+                sbDebug("SB: przełączono na Studio", mediaId)
                 return@launch
             }
             if (result.error != null) {
-                showBanner("SB debug: błąd ${result.error}")
+                sbDebug("SB: błąd ${result.error}", mediaId)
                 return@launch
             }
             if (result.segments.isEmpty()) {
-                showBanner("SB debug: 0 segmentów (HTTP ${result.code}, id=$videoId)")
+                sbDebug("SB: 0 seg. (HTTP ${result.code}, id=$videoId)", mediaId)
                 return@launch
             }
-            showBanner("SB debug: znaleziono ${result.segments.size} seg. (id=$videoId)")
+            sbDebug("SB: znaleziono ${result.segments.size} seg. (id=$videoId)", mediaId)
             sponsorBlockSegments = result.segments
             startSponsorBlockWatcher()
+        }
+    }
+
+    private fun sbDebug(msg: String, mediaId: String? = null) {
+        com.mochyy.mochymusic.utils.PlaybackLogManager.log(
+            com.mochyy.mochymusic.utils.PlaybackLogLevel.INFO,
+            msg,
+            mediaId,
+        )
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(this@MusicService, msg, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3736,7 +3747,7 @@ class MusicService :
                             val target = hit.endMs.coerceAtMost((dur - 200L).coerceAtLeast(0L))
                             if (target > pos + 300L) {
                                 activePlayer.seekTo(target)
-                                showBanner("SponsorBlock: pominięto ${hit.label}")
+                                sbDebug("SponsorBlock: pominięto ${hit.label}", activeId)
                             }
                         }
                     }
