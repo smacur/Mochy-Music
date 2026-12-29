@@ -30,6 +30,12 @@ class SponsorBlockManager(
             }
     }
 
+    data class LookupResult(
+        val segments: List<Segment>,
+        val code: Int,
+        val error: String? = null,
+    )
+
     private val httpClient by lazy {
         clientProvider().newBuilder()
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -37,13 +43,13 @@ class SponsorBlockManager(
             .build()
     }
 
-    private val cache = object : LinkedHashMap<String, List<Segment>>(100, 0.75f, true) {
+    private val cache = object : LinkedHashMap<String, LookupResult>(100, 0.75f, true) {
         override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<String, List<Segment>>?,
+            eldest: MutableMap.MutableEntry<String, LookupResult>?,
         ): Boolean = size > 100
     }
 
-    suspend fun getSegments(videoId: String): List<Segment> {
+    suspend fun getSegments(videoId: String): LookupResult {
         synchronized(cache) {
             cache[videoId]?.let { return it }
         }
@@ -56,22 +62,24 @@ class SponsorBlockManager(
                 val request = Request.Builder()
                     .url(url)
                     .header("Accept", "application/json")
+                    .header("User-Agent", "MochyMusic-SponsorBlock/1.0")
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
-                    val parsed = when (response.code) {
-                        404 -> emptyList()
-                        in 200..299 -> parseSegments(response.body?.string().orEmpty())
-                        else -> return@withContext emptyList()
+                    val code = response.code
+                    val result = when (code) {
+                        404 -> LookupResult(emptyList(), 404)
+                        in 200..299 -> LookupResult(parseSegments(response.body?.string().orEmpty()), code)
+                        else -> return@withContext LookupResult(emptyList(), code, "HTTP $code")
                     }
                     synchronized(cache) {
-                        cache[videoId] = parsed
+                        cache[videoId] = result
                     }
-                    parsed
+                    result
                 }
             } catch (e: Exception) {
                 Timber.tag(TAG).d(e, "SponsorBlock lookup failed for $videoId")
-                emptyList()
+                LookupResult(emptyList(), -1, e.javaClass.simpleName + ": " + (e.message ?: ""))
             }
         }
     }

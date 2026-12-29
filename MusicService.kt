@@ -3662,18 +3662,43 @@ class MusicService :
 
         if (mediaId == null || mediaId.startsWith("LOCAL_")) return
         if (com.mochyy.mochymusic.utils.OfflineMode.isOn) return
-        val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId) ?: return
+        val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId)
+        if (videoId == null) {
+            showBanner("SB debug: brak YT ID ($mediaId)")
+            return
+        }
         val src = resolvedSourceIds[mediaId]
-        if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) return
-        if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) return
+        if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
+            showBanner("SB debug: inne źródło ($src)")
+            return
+        }
+        if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
+            showBanner("SB debug: tryb Studio aktywny")
+            return
+        }
 
         sponsorBlockJob = scope.launch {
-            val segments = sponsorBlock.getSegments(videoId)
-            if (sponsorBlockMediaId != mediaId || segments.isEmpty()) return@launch
+            val result = sponsorBlock.getSegments(videoId)
+            if (sponsorBlockMediaId != mediaId) return@launch
             val currentSrc = resolvedSourceIds[mediaId]
-            if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) return@launch
-            if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) return@launch
-            sponsorBlockSegments = segments
+            if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
+                showBanner("SB debug: przełączono na $currentSrc")
+                return@launch
+            }
+            if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
+                showBanner("SB debug: przełączono na Studio")
+                return@launch
+            }
+            if (result.error != null) {
+                showBanner("SB debug: błąd ${result.error}")
+                return@launch
+            }
+            if (result.segments.isEmpty()) {
+                showBanner("SB debug: 0 segmentów (HTTP ${result.code}, id=$videoId)")
+                return@launch
+            }
+            showBanner("SB debug: znaleziono ${result.segments.size} seg. (id=$videoId)")
+            sponsorBlockSegments = result.segments
             startSponsorBlockWatcher()
         }
     }
@@ -7236,4 +7261,3 @@ private data class PassSettings(
 
 // reads a restore point from an older version even if fields were added since
 private val passJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-
