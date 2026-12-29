@@ -29,6 +29,7 @@ class AudioFxChainProcessor(
     private val silence: SilenceDetectorAudioProcessor,
     private val haptic: HapticAudioProcessor,
     private val crossmix: CrossmixTransitionAudioProcessor,
+    private val karaoke: KaraokeAudioProcessor,
 ) : AudioProcessor {
 
     private var activeMask = 0
@@ -65,6 +66,7 @@ class AudioFxChainProcessor(
         tryConfigure(BitSilence, silence)
         tryConfigure(BitHaptic, haptic)
         tryConfigure(BitCrossmix, crossmix)
+        tryConfigure(BitKaraoke, karaoke)
 
         pendingMask = mask
         configuredOutput = if (mask != 0) fmt else AudioProcessor.AudioFormat.NOT_SET
@@ -156,6 +158,11 @@ class AudioFxChainProcessor(
             cur = seatPan.getOutput()
             owned = true
         }
+        if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass()) {
+            karaoke.queueInput(cur)
+            cur = karaoke.getOutput()
+            owned = true
+        }
         if ((activeMask and BitSilence) != 0 && !silence.canBypass()) {
             silence.inspect(cur)
         }
@@ -201,6 +208,7 @@ class AudioFxChainProcessor(
         if ((activeMask and BitSilence) != 0) silence.queueEndOfStream()
         if ((activeMask and BitHaptic) != 0) haptic.queueEndOfStream()
         if ((activeMask and BitCrossmix) != 0) crossmix.queueEndOfStream()
+        if ((activeMask and BitKaraoke) != 0) karaoke.queueEndOfStream()
     }
 
     override fun getOutput(): ByteBuffer {
@@ -228,6 +236,7 @@ class AudioFxChainProcessor(
         if ((activeMask and BitSilence) != 0) silence.flush()
         if ((activeMask and BitHaptic) != 0) haptic.flush()
         if ((activeMask and BitCrossmix) != 0) crossmix.flush()
+        if ((activeMask and BitKaraoke) != 0) karaoke.flush()
     }
 
     override fun reset() {
@@ -247,6 +256,7 @@ class AudioFxChainProcessor(
         silence.reset()
         haptic.reset()
         crossmix.reset()
+        karaoke.reset()
     }
 
     private companion object {
@@ -262,5 +272,6 @@ class AudioFxChainProcessor(
         private const val BitHaptic = 1 shl 8
         private const val BitCrossmix = 1 shl 9
         private const val BitSeat = 1 shl 10
+        private const val BitKaraoke = 1 shl 11
     }
 }
