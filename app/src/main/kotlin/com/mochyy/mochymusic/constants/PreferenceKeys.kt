@@ -1577,3 +1577,15 @@ val FontCustomizerConfigKey = stringPreferencesKey("fontCustomizerConfig")
 
 // true = redesigned grid settings layout (default), false = classic list layout
 val SettingsGridViewKey = booleanPreferencesKey("settingsGridView")
+
+// SponsorBlock
+val SponsorBlockEnabledKey = booleanPreferencesKey("sponsorBlockEnabled")
+val SponsorBlockShowToastKey = booleanPreferencesKey("sponsorBlockShowToast")
+val SponsorBlockMusicOfftopicKey = booleanPreferencesKey("sponsorBlockMusicOfftopic")
+val SponsorBlockSponsorKey = booleanPreferencesKey("sponsorBlockSponsor")
+val SponsorBlockSelfPromoKey = booleanPreferencesKey("sponsorBlockSelfPromo")
+val SponsorBlockInteractionKey = booleanPreferencesKey("sponsorBlockInteraction")
+val SponsorBlockIntroKey = booleanPreferencesKey("sponsorBlockIntro")
+val SponsorBlockOutroKey = booleanPreferencesKey("sponsorBlockOutro")
+val SponsorBlockPreviewKey = booleanPreferencesKey("sponsorBlockPreview")
+val SponsorBlockFillerKey = booleanPreferencesKey("sponsorBlockFiller")
