@@ -26,15 +26,11 @@ class SponsorBlockManager(
                 "interaction" -> "prośbę o subskrypcję"
                 "intro" -> "intro"
                 "outro" -> "outro"
+                "preview" -> "zapowiedź"
+                "filler" -> "wypełniacz"
                 else -> category
             }
     }
-
-    data class LookupResult(
-        val segments: List<Segment>,
-        val code: Int,
-        val error: String? = null,
-    )
 
     private val httpClient by lazy {
         clientProvider().newBuilder()
@@ -43,19 +39,19 @@ class SponsorBlockManager(
             .build()
     }
 
-    private val cache = object : LinkedHashMap<String, LookupResult>(100, 0.75f, true) {
+    private val cache = object : LinkedHashMap<String, List<Segment>>(100, 0.75f, true) {
         override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<String, LookupResult>?,
+            eldest: MutableMap.MutableEntry<String, List<Segment>>?,
         ): Boolean = size > 100
     }
 
-    suspend fun getSegments(videoId: String): LookupResult {
+    suspend fun getSegments(videoId: String): List<Segment> {
         synchronized(cache) {
             cache[videoId]?.let { return it }
         }
         return withContext(Dispatchers.IO) {
             try {
-                val categoriesJson = JSONArray(DEFAULT_CATEGORIES).toString()
+                val categoriesJson = JSONArray(ALL_CATEGORIES).toString()
                 val url = "https://sponsor.ajay.app/api/skipSegments" +
                     "?videoID=${URLEncoder.encode(videoId, "UTF-8")}" +
                     "&categories=${URLEncoder.encode(categoriesJson, "UTF-8")}"
@@ -66,20 +62,19 @@ class SponsorBlockManager(
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
-                    val code = response.code
-                    val result = when (code) {
-                        404 -> LookupResult(emptyList(), 404)
-                        in 200..299 -> LookupResult(parseSegments(response.body?.string().orEmpty()), code)
-                        else -> return@withContext LookupResult(emptyList(), code, "HTTP $code")
+                    val parsed = when (response.code) {
+                        404 -> emptyList()
+                        in 200..299 -> parseSegments(response.body?.string().orEmpty())
+                        else -> return@withContext emptyList()
                     }
                     synchronized(cache) {
-                        cache[videoId] = result
+                        cache[videoId] = parsed
                     }
-                    result
+                    parsed
                 }
             } catch (e: Exception) {
                 Timber.tag(TAG).d(e, "SponsorBlock lookup failed for $videoId")
-                LookupResult(emptyList(), -1, e.javaClass.simpleName + ": " + (e.message ?: ""))
+                emptyList()
             }
         }
     }
@@ -107,8 +102,17 @@ class SponsorBlockManager(
         return result
     }
 
-    private companion object {
-        const val TAG = "SponsorBlock"
-        val DEFAULT_CATEGORIES = listOf("music_offtopic", "sponsor", "selfpromo", "interaction", "intro", "outro")
+    companion object {
+        private const val TAG = "SponsorBlock"
+        val ALL_CATEGORIES = listOf(
+            "music_offtopic",
+            "sponsor",
+            "selfpromo",
+            "interaction",
+            "intro",
+            "outro",
+            "preview",
+            "filler",
+        )
     }
 }

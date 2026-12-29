@@ -946,6 +946,12 @@ class MusicService :
     private var sponsorBlockWatcherJob: Job? = null
     private var sponsorBlockMediaId: String? = null
     @Volatile
+    private var sponsorBlockEnabled = true
+    @Volatile
+    private var sponsorBlockShowToast = true
+    @Volatile
+    private var sponsorBlockCategories: Set<String> = SponsorBlockManager.ALL_CATEGORIES.toSet()
+    @Volatile
     private var sponsorBlockSegments: List<SponsorBlockManager.Segment> = emptyList()
     private val sponsorBlockSkippedKeys = HashSet<String>()
 
@@ -1688,6 +1694,40 @@ class MusicService :
             .map(PreloadSettings::from)
             .distinctUntilChanged()
             .collect(scope, preloader::onSettingsChanged)
+
+        dataStore.data
+            .map { prefs ->
+                val enabled = prefs[com.mochyy.mochymusic.constants.SponsorBlockEnabledKey] ?: true
+                val showToast = prefs[com.mochyy.mochymusic.constants.SponsorBlockShowToastKey] ?: true
+                val categories = buildSet {
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockMusicOfftopicKey] ?: true) add("music_offtopic")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockSponsorKey] ?: true) add("sponsor")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockSelfPromoKey] ?: true) add("selfpromo")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockInteractionKey] ?: true) add("interaction")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockIntroKey] ?: true) add("intro")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockOutroKey] ?: true) add("outro")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockPreviewKey] ?: true) add("preview")
+                    if (prefs[com.mochyy.mochymusic.constants.SponsorBlockFillerKey] ?: true) add("filler")
+                }
+                Triple(enabled, showToast, categories)
+            }
+            .distinctUntilChanged()
+            .collect(scope) { (enabled, showToast, categories) ->
+                val wasEnabled = sponsorBlockEnabled
+                sponsorBlockEnabled = enabled
+                sponsorBlockShowToast = showToast
+                sponsorBlockCategories = categories
+                if (!enabled || categories.isEmpty()) {
+                    sponsorBlockJob?.cancel()
+                    sponsorBlockJob = null
+                    sponsorBlockWatcherJob?.cancel()
+                    sponsorBlockWatcherJob = null
+                } else if (!wasEnabled && isPlayerReady.value) {
+                    player.currentMediaItem?.let { loadSponsorBlockFor(it) }
+                } else if (sponsorBlockSegments.isNotEmpty() && sponsorBlockWatcherJob?.isActive != true) {
+                    startSponsorBlockWatcher()
+                }
+            }
 
         // restore persisted queue files off the main thread and apply player state right after queue load without a racy delay
         if (dataStore.get(PersistentQueueKey, true)) {
@@ -3660,57 +3700,22 @@ class MusicService :
         sponsorBlockSkippedKeys.clear()
         sponsorBlockMediaId = mediaId
 
+        if (!sponsorBlockEnabled || sponsorBlockCategories.isEmpty()) return
         if (mediaId == null || mediaId.startsWith("LOCAL_")) return
         if (com.mochyy.mochymusic.utils.OfflineMode.isOn) return
-        val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId)
-        if (videoId == null) {
-            sbDebug("SB: brak YT ID ($mediaId)", mediaId)
-            return
-        }
+        val videoId = com.mochyy.mochymusic.utils.youtubeIdOrNull(mediaId) ?: return
         val src = resolvedSourceIds[mediaId]
-        if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
-            sbDebug("SB: inne źródło ($src)", mediaId)
-            return
-        }
-        if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
-            sbDebug("SB: tryb Studio aktywny", mediaId)
-            return
-        }
+        if (src != null && src != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) return
+        if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) return
 
         sponsorBlockJob = scope.launch {
-            val result = sponsorBlock.getSegments(videoId)
-            if (sponsorBlockMediaId != mediaId) return@launch
+            val segments = sponsorBlock.getSegments(videoId)
+            if (sponsorBlockMediaId != mediaId || segments.isEmpty()) return@launch
             val currentSrc = resolvedSourceIds[mediaId]
-            if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) {
-                sbDebug("SB: przełączono na $currentSrc", mediaId)
-                return@launch
-            }
-            if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) {
-                sbDebug("SB: przełączono na Studio", mediaId)
-                return@launch
-            }
-            if (result.error != null) {
-                sbDebug("SB: błąd ${result.error}", mediaId)
-                return@launch
-            }
-            if (result.segments.isEmpty()) {
-                sbDebug("SB: 0 seg. (HTTP ${result.code}, id=$videoId)", mediaId)
-                return@launch
-            }
-            sbDebug("SB: znaleziono ${result.segments.size} seg. (id=$videoId)", mediaId)
-            sponsorBlockSegments = result.segments
+            if (currentSrc != null && currentSrc != com.mochyy.mochymusic.modules.SourceModules.YouTubeId) return@launch
+            if (studioForVideos && !studioIds[mediaId].isNullOrEmpty()) return@launch
+            sponsorBlockSegments = segments
             startSponsorBlockWatcher()
-        }
-    }
-
-    private fun sbDebug(msg: String, mediaId: String? = null) {
-        com.mochyy.mochymusic.utils.PlaybackLogManager.log(
-            com.mochyy.mochymusic.utils.PlaybackLogLevel.INFO,
-            msg,
-            mediaId,
-        )
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(this@MusicService, msg, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3719,6 +3724,7 @@ class MusicService :
         sponsorBlockWatcherJob = scope.launch {
             while (isActive) {
                 isPlayingFlow.first { it }
+                if (!sponsorBlockEnabled || sponsorBlockCategories.isEmpty()) break
                 val segments = sponsorBlockSegments
                 if (segments.isEmpty()) break
                 val activePlayer = player
@@ -3736,9 +3742,11 @@ class MusicService :
                 ) {
                     val pos = activePlayer.currentPosition
                     val dur = activePlayer.duration
+                    val enabledCategories = sponsorBlockCategories
                     if (dur != C.TIME_UNSET && dur > 0L) {
                         val hit = segments.firstOrNull { seg ->
-                            seg.key !in sponsorBlockSkippedKeys &&
+                            seg.category in enabledCategories &&
+                                seg.key !in sponsorBlockSkippedKeys &&
                                 pos >= seg.startMs &&
                                 pos < seg.endMs - 500L
                         }
@@ -3747,7 +3755,9 @@ class MusicService :
                             val target = hit.endMs.coerceAtMost((dur - 200L).coerceAtLeast(0L))
                             if (target > pos + 300L) {
                                 activePlayer.seekTo(target)
-                                sbDebug("SponsorBlock: pominięto ${hit.label}", activeId)
+                                if (sponsorBlockShowToast) {
+                                    showBanner("SponsorBlock: pominięto ${hit.label}")
+                                }
                             }
                         }
                     }
