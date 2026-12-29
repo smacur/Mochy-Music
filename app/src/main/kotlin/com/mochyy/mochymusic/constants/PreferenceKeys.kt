@@ -1589,3 +1589,7 @@ val SponsorBlockIntroKey = booleanPreferencesKey("sponsorBlockIntro")
 val SponsorBlockOutroKey = booleanPreferencesKey("sponsorBlockOutro")
 val SponsorBlockPreviewKey = booleanPreferencesKey("sponsorBlockPreview")
 val SponsorBlockFillerKey = booleanPreferencesKey("sponsorBlockFiller")
+
+// Karaoke
+val KaraokeEnabledKey = booleanPreferencesKey("karaokeEnabled")
+val KaraokeVocalLevelKey = floatPreferencesKey("karaokeVocalLevel")
