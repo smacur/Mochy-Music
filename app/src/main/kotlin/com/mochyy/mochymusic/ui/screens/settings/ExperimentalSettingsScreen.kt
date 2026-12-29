@@ -133,14 +133,18 @@ fun ExperimentalSettingsScreen(navController: NavController) {
                                             "Nie pobrano — dotknij, aby pobrać model (~50 MB)"
                                         is KaraokeModelManager.Status.Downloading -> {
                                             val pct = (st.progress * 100f).toInt()
+                                            val dl = (st.downloadedMb * 10f).toInt() / 10f
+                                            val tot = (st.totalMb * 10f).toInt() / 10f
                                             if (st.totalMb > 0f) {
-                                                "Pobieranie $pct% (%.1f / %.1f MB)".format(st.downloadedMb, st.totalMb)
+                                                "Pobieranie $pct% ($dl / $tot MB)"
                                             } else {
-                                                "Pobieranie... (%.1f MB)".format(st.downloadedMb)
+                                                "Pobieranie... ($dl MB)"
                                             }
                                         }
-                                        is KaraokeModelManager.Status.Ready ->
-                                            "Pobrany (%.1f MB) — dotknij, aby usunąć".format(st.sizeMb)
+                                        is KaraokeModelManager.Status.Ready -> {
+                                            val sz = (st.sizeMb * 10f).toInt() / 10f
+                                            "Pobrany ($sz MB) — dotknij, aby usunąć"
+                                        }
                                         is KaraokeModelManager.Status.Error ->
                                             "Błąd: ${st.message} — dotknij, aby ponowić"
                                     }
@@ -153,7 +157,7 @@ fun ExperimentalSettingsScreen(navController: NavController) {
                                 when (karaokeModelStatus) {
                                     is KaraokeModelManager.Status.Downloading -> Unit
                                     is KaraokeModelManager.Status.Ready -> KaraokeModelManager.deleteModel(context)
-                                    else -> coroutineScope.launch { KaraokeModelManager.downloadModel(context) }
+                                    else -> KaraokeModelManager.startDownload(context)
                                 }
                             }
                         )
