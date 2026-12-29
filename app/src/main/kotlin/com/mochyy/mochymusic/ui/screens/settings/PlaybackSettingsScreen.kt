@@ -52,6 +52,16 @@ import com.mochyy.mochymusic.constants.PersistentQueueKey
 import com.mochyy.mochymusic.constants.PersistentShuffleAcrossQueuesKey
 import com.mochyy.mochymusic.constants.ResumeOnBluetoothConnectKey
 import com.mochyy.mochymusic.constants.SkipSilenceKey
+import com.mochyy.mochymusic.constants.SponsorBlockEnabledKey
+import com.mochyy.mochymusic.constants.SponsorBlockShowToastKey
+import com.mochyy.mochymusic.constants.SponsorBlockMusicOfftopicKey
+import com.mochyy.mochymusic.constants.SponsorBlockSponsorKey
+import com.mochyy.mochymusic.constants.SponsorBlockSelfPromoKey
+import com.mochyy.mochymusic.constants.SponsorBlockInteractionKey
+import com.mochyy.mochymusic.constants.SponsorBlockIntroKey
+import com.mochyy.mochymusic.constants.SponsorBlockOutroKey
+import com.mochyy.mochymusic.constants.SponsorBlockPreviewKey
+import com.mochyy.mochymusic.constants.SponsorBlockFillerKey
 import com.mochyy.mochymusic.constants.StopPlaybackOnTaskRemovedKey
 import com.mochyy.mochymusic.constants.StreamFailureTimeoutKey
 import com.mochyy.mochymusic.ui.component.DefaultPlayerSeekBarSlider
@@ -91,6 +101,7 @@ fun PlaybackSettingsScreen(navController: NavController) {
 
 @Composable
 private fun PlaybackExtras(navController: NavController, query: String) {
+    SettingsSection("SponsorBlock", sponsorBlockItems().matching(query))
     SettingsSection(stringResource(R.string.settings_section_preload), preloadItems().matching(query))
     SettingsSection(stringResource(R.string.settings_section_failures), failureItems().matching(query))
     SettingsSection(stringResource(R.string.settings_related), relatedItems(navController).matching(query))
@@ -357,3 +368,103 @@ private fun relatedItems(navController: NavController): List<SettingsItem> = lis
         onClick = { navController.navigate("audio_pass") },
     ),
 )
+
+@Composable
+private fun sponsorBlockItems(): List<SettingsItem> {
+    val (enabled, onEnabledChange) = rememberPreference(SponsorBlockEnabledKey, defaultValue = true)
+    val (showToast, onShowToastChange) = rememberPreference(SponsorBlockShowToastKey, defaultValue = true)
+    val (musicOfftopic, onMusicOfftopicChange) = rememberPreference(SponsorBlockMusicOfftopicKey, defaultValue = true)
+    val (sponsor, onSponsorChange) = rememberPreference(SponsorBlockSponsorKey, defaultValue = true)
+    val (selfPromo, onSelfPromoChange) = rememberPreference(SponsorBlockSelfPromoKey, defaultValue = true)
+    val (interaction, onInteractionChange) = rememberPreference(SponsorBlockInteractionKey, defaultValue = true)
+    val (intro, onIntroChange) = rememberPreference(SponsorBlockIntroKey, defaultValue = true)
+    val (outro, onOutroChange) = rememberPreference(SponsorBlockOutroKey, defaultValue = true)
+    val (preview, onPreviewChange) = rememberPreference(SponsorBlockPreviewKey, defaultValue = true)
+    val (filler, onFillerChange) = rememberPreference(SponsorBlockFillerKey, defaultValue = true)
+    return listOf(
+        switchItem(
+            key = "SponsorBlock",
+            title = "SponsorBlock",
+            description = "Automatycznie pomijaj wybrane fragmenty w utworach z YouTube",
+            icon = painterResource(R.drawable.skip_next),
+            checked = enabled,
+            onCheckedChange = onEnabledChange,
+        ),
+        switchItem(
+            key = "SponsorBlock notification",
+            title = "Powiadomienie o pominięciu",
+            icon = painterResource(R.drawable.skip_next),
+            checked = showToast,
+            onCheckedChange = onShowToastChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock music_offtopic",
+            title = "Fragmenty pozamuzyczne",
+            description = "Gadki, scenki i cisza w teledyskach",
+            icon = painterResource(R.drawable.music_note),
+            checked = musicOfftopic,
+            onCheckedChange = onMusicOfftopicChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock sponsor",
+            title = "Sponsorzy",
+            description = "Płatne promocje i reklamy",
+            icon = painterResource(R.drawable.skip_next),
+            checked = sponsor,
+            onCheckedChange = onSponsorChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock selfpromo",
+            title = "Autopromocja",
+            description = "Nieopłacona reklama własnych produktów i linków",
+            icon = painterResource(R.drawable.skip_next),
+            checked = selfPromo,
+            onCheckedChange = onSelfPromoChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock interaction",
+            title = "Prośby o subskrypcję",
+            description = "Przypomnienia o lajkach, subskrypcji i komentarzach",
+            icon = painterResource(R.drawable.skip_next),
+            checked = interaction,
+            onCheckedChange = onInteractionChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock intro",
+            title = "Intro / przerwa na początku",
+            icon = painterResource(R.drawable.skip_next),
+            checked = intro,
+            onCheckedChange = onIntroChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock outro",
+            title = "Outro / napisy końcowe",
+            icon = painterResource(R.drawable.skip_next),
+            checked = outro,
+            onCheckedChange = onOutroChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock preview",
+            title = "Zapowiedzi / skróty",
+            icon = painterResource(R.drawable.skip_next),
+            checked = preview,
+            onCheckedChange = onPreviewChange,
+            subOptionOf = enabled,
+        ),
+        switchItem(
+            key = "SponsorBlock filler",
+            title = "Wypełniacze / dygresje",
+            icon = painterResource(R.drawable.skip_next),
+            checked = filler,
+            onCheckedChange = onFillerChange,
+            subOptionOf = enabled,
+        ),
+    )
+}
