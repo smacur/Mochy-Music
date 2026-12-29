@@ -1,5 +1,3 @@
-// CarRows.kt
-
 package com.mochyy.mochymusic.car.screens
 
 import android.graphics.Bitmap
@@ -69,6 +67,7 @@ internal fun CarApp.playerButton(): Action =
 internal fun CarApp.searchButton(): Action =
     Action.Builder()
         .setIcon(searchIcon())
+        .setBackgroundColor(CarColor.PRIMARY)
         .setOnClickListener { push(CarSearchScreen(this)) }
         .build()
 
