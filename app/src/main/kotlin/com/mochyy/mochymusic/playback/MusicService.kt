@@ -1565,8 +1565,9 @@ class MusicService :
             dataStore.data.map { transitionModeOf(it) != CrossmixMode.OFF },
             audioLab.shapesSound,
             activePlaylistMixItEnabledFlow,
-        ) { offloadPref, transitions, shapesSound, mixIt ->
-             offloadPref && !transitions && !shapesSound && !mixIt
+            com.mochyy.mochymusic.playback.audio.KaraokeState.enabledFlow,
+        ) { offloadPref, transitions, shapesSound, mixIt, karaokeOn ->
+             offloadPref && !transitions && !shapesSound && !mixIt && !karaokeOn
         }.distinctUntilChanged()
         .collectLatest(scope) { useOffload ->
              player.setOffloadEnabled(useOffload)
@@ -1694,6 +1695,18 @@ class MusicService :
             .map(PreloadSettings::from)
             .distinctUntilChanged()
             .collect(scope, preloader::onSettingsChanged)
+
+        com.mochyy.mochymusic.playback.audio.KaraokeModelManager.refreshStatus(applicationContext)
+        dataStore.data
+            .map { prefs ->
+                val enabled = prefs[com.mochyy.mochymusic.constants.KaraokeEnabledKey] ?: false
+                val level = prefs[com.mochyy.mochymusic.constants.KaraokeVocalLevelKey] ?: 0.15f
+                enabled to level
+            }
+            .distinctUntilChanged()
+            .collect(scope) { (enabled, level) ->
+                com.mochyy.mochymusic.playback.audio.KaraokeState.update(enabled, level)
+            }
 
         dataStore.data
             .map { prefs ->
@@ -1916,6 +1929,7 @@ class MusicService :
             silence = silenceProcessor,
             haptic = hapticAudioProcessor,
             crossmix = crossmixProcessor,
+            karaoke = com.mochyy.mochymusic.playback.audio.KaraokeAudioProcessor(applicationContext),
         )
 
         val player = ExoPlayer.Builder(this)
