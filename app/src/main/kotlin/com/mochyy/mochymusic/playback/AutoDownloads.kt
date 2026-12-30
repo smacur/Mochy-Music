@@ -54,3 +54,4 @@ object AutoDownloads {
         return json.keys().asSequence().associateWith { json.optLong(it) }
     }
 }
+
