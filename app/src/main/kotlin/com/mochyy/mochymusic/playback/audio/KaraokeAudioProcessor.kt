@@ -5,26 +5,565 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.audio.AudioSink
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import timber.log.Timber
+import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 private const val KARAOKE_TAG = "KaraokeAudio"
+private const val CACHE_DIR_NAME = "karaoke_cache"
+private const val CACHE_MAGIC = 0x4B415232 // "KAR2"
+private const val CACHE_HEADER_BYTES = 24L
+private const val BYTES_PER_CACHED_FRAME = 8 // 4x Short: mixL, mixR, instL, instR
+private const val MAX_CACHE_BYTES = 250L * 1024L * 1024L
+private const val MAX_SOURCE_BYTES = 120L * 1024L * 1024L
+
+sealed interface KaraokeCacheState {
+    data object Idle : KaraokeCacheState
+    data object ModelMissing : KaraokeCacheState
+    data class Preparing(val mediaId: String, val progress: Float) : KaraokeCacheState
+    data class Ready(val mediaId: String) : KaraokeCacheState
+    data class Error(val mediaId: String, val message: String) : KaraokeCacheState
+}
+
+internal class KaraokeCacheSession(
+    val mediaId: String,
+    val file: File,
+    @Volatile var sampleRate: Int,
+    @Volatile var readyFrames: Long,
+    @Volatile var complete: Boolean,
+)
+
+object KaraokeCacheManager {
+    private val sessions = ConcurrentHashMap<String, KaraokeCacheSession>()
+    private val _state = MutableStateFlow<KaraokeCacheState>(KaraokeCacheState.Idle)
+    val state: StateFlow<KaraokeCacheState> = _state.asStateFlow()
+
+    private val jobLock = Any()
+    private val jobGen = AtomicInteger(0)
+    private var activeMediaId: String? = null
+    private var activeFuture: Future<*>? = null
+
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "karaoke-cache-worker").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY
+        }
+    }
+
+    internal fun getSession(mediaId: String): KaraokeCacheSession? {
+        sessions[mediaId]?.let { if (it.file.exists()) return it }
+        return null
+    }
+
+    fun cancelActive() {
+        synchronized(jobLock) {
+            jobGen.incrementAndGet()
+            activeFuture?.cancel(true)
+            activeFuture = null
+            activeMediaId = null
+        }
+        _state.value = KaraokeCacheState.Idle
+    }
+
+    @UnstableApi
+    fun ensureTrack(
+        context: Context,
+        mediaId: String,
+        uri: Uri,
+        cacheKey: String,
+        dataSourceFactory: DataSource.Factory,
+    ) {
+        val appContext = context.applicationContext
+        if (!KaraokeModelManager.isModelReady(appContext)) {
+            _state.value = KaraokeCacheState.ModelMissing
+            return
+        }
+
+        val cacheFile = cacheFileFor(appContext, mediaId)
+        readCompletedHeader(cacheFile, mediaId)?.let { existing ->
+            sessions[mediaId] = existing
+            existing.file.setLastModified(System.currentTimeMillis())
+            _state.value = KaraokeCacheState.Ready(mediaId)
+            return
+        }
+
+        synchronized(jobLock) {
+            if (activeMediaId == mediaId && activeFuture?.isDone == false) return
+            val myGen = jobGen.incrementAndGet()
+            activeFuture?.cancel(true)
+            activeMediaId = mediaId
+            _state.value = KaraokeCacheState.Preparing(mediaId, 0f)
+            activeFuture = worker.submit {
+                runCatching {
+                    processTrackToCache(
+                        context = appContext,
+                        mediaId = mediaId,
+                        uri = uri,
+                        cacheKey = cacheKey,
+                        dataSourceFactory = dataSourceFactory,
+                        cacheFile = cacheFile,
+                        isCancelled = { myGen != jobGen.get() || Thread.currentThread().isInterrupted },
+                    )
+                }.onFailure { e ->
+                    if (myGen == jobGen.get()) {
+                        Timber.tag(KARAOKE_TAG).e(e, "Background karaoke pre-computation failed for $mediaId")
+                        _state.value = KaraokeCacheState.Error(mediaId, e.message ?: e.javaClass.simpleName)
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearCache(context: Context) {
+        cancelActive()
+        sessions.clear()
+        runCatching { cacheDir(context).listFiles()?.forEach { it.delete() } }
+    }
+
+    private fun cacheDir(context: Context): File =
+        File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+
+    private fun cacheFileFor(context: Context, mediaId: String): File {
+        val digest = MessageDigest.getInstance("SHA-1").digest(mediaId.toByteArray())
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return File(cacheDir(context), "$hex.kcache")
+    }
+
+    private fun readCompletedHeader(file: File, mediaId: String): KaraokeCacheSession? {
+        if (!file.exists() || file.length() <= CACHE_HEADER_BYTES) return null
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val hdr = ByteArray(CACHE_HEADER_BYTES.toInt())
+                if (raf.read(hdr) != hdr.size) return null
+                val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = bb.int
+                val sampleRate = bb.int
+                val totalFrames = bb.long
+                val complete = bb.int
+                if (magic != CACHE_MAGIC || sampleRate <= 0 || complete != 1 || totalFrames <= 0L) {
+                    return null
+                }
+                val expectedBytes = CACHE_HEADER_BYTES + totalFrames * BYTES_PER_CACHED_FRAME
+                if (file.length() < expectedBytes) return null
+                KaraokeCacheSession(
+                    mediaId = mediaId,
+                    file = file,
+                    sampleRate = sampleRate,
+                    readyFrames = totalFrames,
+                    complete = true,
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun evictOldCacheFiles(context: Context, keepFile: File) {
+        val dir = cacheDir(context)
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".kcache") } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_CACHE_BYTES) return
+        val sorted = files.sortedBy { it.lastModified() }
+        for (f in sorted) {
+            if (total <= MAX_CACHE_BYTES) break
+            if (f.absolutePath == keepFile.absolutePath) continue
+            val len = f.length()
+            if (f.delete()) {
+                total -= len
+                sessions.entries.removeIf { it.value.file.absolutePath == f.absolutePath }
+            }
+        }
+    }
+
+    @UnstableApi
+    private fun processTrackToCache(
+        context: Context,
+        mediaId: String,
+        uri: Uri,
+        cacheKey: String,
+        dataSourceFactory: DataSource.Factory,
+        cacheFile: File,
+        isCancelled: () -> Boolean,
+    ) {
+        val engine = KaraokeOnnxRuntime.ensureLoadedBlocking(context)
+            ?: throw IllegalStateException("ONNX engine unavailable")
+        if (isCancelled()) return
+
+        evictOldCacheFiles(context, cacheFile)
+
+        var tempSourceFile: File? = null
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var writerRaf: RandomAccessFile? = null
+
+        try {
+            val scheme = uri.scheme
+            if (scheme == "content" || scheme == "file") {
+                extractor.setDataSource(context, uri, null)
+            } else {
+                val srcFile = File(cacheDir(context), "${cacheFile.nameWithoutExtension}.src.tmp")
+                tempSourceFile = srcFile
+                copyStreamToFile(dataSourceFactory, uri, cacheKey, srcFile, isCancelled)
+                if (isCancelled()) return
+                extractor.setDataSource(srcFile.absolutePath)
+            }
+
+            var audioTrackIndex = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || trackFormat == null) {
+                throw IllegalStateException("No audio track found")
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME)
+                ?: throw IllegalStateException("Missing audio MIME")
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION)
+            } else 0L
+            var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else 48000
+            var channelCount = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else 2
+            var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
+
+            if (cacheFile.exists()) cacheFile.delete()
+            writerRaf = RandomAccessFile(cacheFile, "rw")
+            writeHeader(writerRaf, sampleRate, 0L, complete = false)
+
+            val session = KaraokeCacheSession(
+                mediaId = mediaId,
+                file = cacheFile,
+                sampleRate = sampleRate,
+                readyFrames = 0L,
+                complete = false,
+            )
+            sessions[mediaId] = session
+
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                configure(trackFormat, null, null, 0)
+                start()
+            }
+
+            val chunkSize = engine.chunkSize
+            val margin = BG_MARGIN_SAMPLES
+            val fade = BG_FADE_SAMPLES
+            val step = chunkSize - 2 * margin
+            val keep = 2 * margin
+            val inL = FloatArray(chunkSize)
+            val inR = FloatArray(chunkSize)
+            var inCount = 0
+            var chunkIdx = 0
+            var writtenFrames = 0L
+            val tail = KaraokeOverlapTail(fade)
+            val writeBuf = ByteBuffer.allocate(chunkSize * BYTES_PER_CACHED_FRAME)
+                .order(ByteOrder.LITTLE_ENDIAN)
+
+            fun flushAiChunk(validLen: Int, isEos: Boolean) {
+                val ready = engine.processChunk(
+                    chunkL = inL,
+                    chunkR = inR,
+                    validLen = validLen,
+                    chunkIdx = chunkIdx++,
+                    isEos = isEos,
+                    margin = margin,
+                    fade = fade,
+                    tail = tail,
+                    isCancelled = isCancelled,
+                ) ?: return
+                if (isCancelled() || ready.length <= 0) return
+
+                writeBuf.clear()
+                val mL = ready.mixL
+                val mR = ready.mixR
+                val iL = ready.instL
+                val iR = ready.instR
+                for (k in 0 until ready.length) {
+                    writeBuf.putShort(mL[k])
+                    writeBuf.putShort(mR[k])
+                    writeBuf.putShort(iL[k])
+                    writeBuf.putShort(iR[k])
+                }
+                writeBuf.flip()
+                writerRaf.seek(CACHE_HEADER_BYTES + writtenFrames * BYTES_PER_CACHED_FRAME)
+                writerRaf.channel.write(writeBuf)
+                writtenFrames += ready.length
+                session.sampleRate = sampleRate
+                session.readyFrames = writtenFrames
+
+                val estTotal = if (durationUs > 0L) (durationUs * sampleRate) / 1_000_000L else 0L
+                val progress = if (estTotal > 0L) {
+                    (writtenFrames.toFloat() / estTotal.toFloat()).coerceIn(0.02f, 0.99f)
+                } else 0.5f
+                _state.value = KaraokeCacheState.Preparing(mediaId, progress)
+            }
+
+            fun pushStereoSample(l: Float, r: Float) {
+                inL[inCount] = l
+                inR[inCount] = r
+                inCount++
+                if (inCount == chunkSize) {
+                    flushAiChunk(validLen = chunkSize, isEos = false)
+                    System.arraycopy(inL, step, inL, 0, keep)
+                    System.arraycopy(inR, step, inR, 0, keep)
+                    inCount = keep
+                }
+            }
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone && !isCancelled()) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val dst = codec.getInputBuffer(inIdx)
+                        if (dst != null) {
+                            val readSize = extractor.readSampleData(dst, 0)
+                            if (readSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(inIdx, 0, readSize, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            session.sampleRate = sampleRate
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && bufferInfo.size > 0) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                            val ch = channelCount.coerceAtLeast(1)
+                            when (pcmEncoding) {
+                                android.media.AudioFormat.ENCODING_PCM_FLOAT -> {
+                                    val frames = bufferInfo.size / (4 * ch)
+                                    for (f in 0 until frames) {
+                                        if (isCancelled()) break
+                                        val l = outBuf.float
+                                        val r = if (ch >= 2) outBuf.float else l
+                                        for (c in 2 until ch) outBuf.float
+                                        pushStereoSample(l, r)
+                                    }
+                                }
+                                android.media.AudioFormat.ENCODING_PCM_32BIT -> {
+                                    val frames = bufferInfo.size / (4 * ch)
+                                    val inv = 1f / 2147483648f
+                                    for (f in 0 until frames) {
+                                        if (isCancelled()) break
+                                        val l = outBuf.int * inv
+                                        val r = if (ch >= 2) outBuf.int * inv else l
+                                        for (c in 2 until ch) outBuf.int
+                                        pushStereoSample(l, r)
+                                    }
+                                }
+                                android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                    val frames = bufferInfo.size / (3 * ch)
+                                    val inv = 1f / 8388608f
+                                    fun read24(): Float {
+                                        val b0 = outBuf.get().toInt() and 0xFF
+                                        val b1 = outBuf.get().toInt() and 0xFF
+                                        val b2 = outBuf.get().toInt()
+                                        return ((b2 shl 16) or (b1 shl 8) or b0) * inv
+                                    }
+                                    for (f in 0 until frames) {
+                                        if (isCancelled()) break
+                                        val l = read24()
+                                        val r = if (ch >= 2) read24() else l
+                                        for (c in 2 until ch) read24()
+                                        pushStereoSample(l, r)
+                                    }
+                                }
+                                else -> {
+                                    val frames = bufferInfo.size / (2 * ch)
+                                    val inv = 1f / 32768f
+                                    for (f in 0 until frames) {
+                                        if (isCancelled()) break
+                                        val l = outBuf.short * inv
+                                        val r = if (ch >= 2) outBuf.short * inv else l
+                                        for (c in 2 until ch) outBuf.short
+                                        pushStereoSample(l, r)
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (isCancelled()) {
+                sessions.remove(mediaId)
+                runCatching { cacheFile.delete() }
+                return
+            }
+
+            val minNeeded = if (chunkIdx > 0) margin - fade else 0
+            if (inCount > minNeeded) {
+                inL.fill(0f, inCount, chunkSize)
+                inR.fill(0f, inCount, chunkSize)
+                flushAiChunk(validLen = inCount, isEos = true)
+            }
+
+            writeHeader(writerRaf, sampleRate, writtenFrames, complete = true)
+            session.sampleRate = sampleRate
+            session.readyFrames = writtenFrames
+            session.complete = true
+            _state.value = KaraokeCacheState.Ready(mediaId)
+            Timber.tag(KARAOKE_TAG).i(
+                "Karaoke AI cache ready for $mediaId: $writtenFrames frames @ ${sampleRate}Hz (${cacheFile.length() / 1024} KB)"
+            )
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+            runCatching { writerRaf?.close() }
+            runCatching { tempSourceFile?.delete() }
+        }
+    }
+
+    @UnstableApi
+    private fun copyStreamToFile(
+        factory: DataSource.Factory,
+        uri: Uri,
+        cacheKey: String,
+        target: File,
+        isCancelled: () -> Boolean,
+    ) {
+        val ds = factory.createDataSource()
+        val spec = DataSpec.Builder()
+            .setUri(uri)
+            .setKey(cacheKey)
+            .build()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        try {
+            ds.open(spec)
+            target.outputStream().use { out ->
+                while (!isCancelled()) {
+                    val n = ds.read(buf, 0, buf.size)
+                    if (n == C.RESULT_END_OF_INPUT) break
+                    if (n > 0) {
+                        out.write(buf, 0, n)
+                        total += n
+                        if (total > MAX_SOURCE_BYTES) break
+                    }
+                }
+            }
+        } finally {
+            runCatching { ds.close() }
+        }
+    }
+
+    private fun writeHeader(raf: RandomAccessFile, sampleRate: Int, totalFrames: Long, complete: Boolean) {
+        val hdr = ByteBuffer.allocate(CACHE_HEADER_BYTES.toInt())
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(CACHE_MAGIC)
+            .putInt(sampleRate)
+            .putLong(totalFrames)
+            .putInt(if (complete) 1 else 0)
+            .putInt(0)
+            .array()
+        raf.seek(0L)
+        raf.write(hdr)
+    }
+
+    private const val BG_MARGIN_SAMPLES = 2048
+    private const val BG_FADE_SAMPLES = 1024
+}
+
+// Delegates ExoPlayer's AudioSink so KaraokeAudioProcessor always knows the exact media timestamp
+@UnstableApi
+class KaraokeTimestampAudioSink(
+    private val delegate: AudioSink,
+    private val karaoke: KaraokeAudioProcessor,
+) : AudioSink by delegate {
+    private var streamOffsetUs: Long = 0L
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        if (streamOffsetUs != outputStreamOffsetUs) {
+            streamOffsetUs = outputStreamOffsetUs
+            karaoke.onSinkFlush()
+        }
+        delegate.setOutputStreamOffsetUs(outputStreamOffsetUs)
+    }
+
+    override fun handleBuffer(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int,
+    ): Boolean {
+        val mediaTimeUs = (presentationTimeUs - streamOffsetUs).coerceAtLeast(0L)
+        karaoke.onAudioBufferTimeUs(mediaTimeUs)
+        return delegate.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    override fun flush() {
+        karaoke.onSinkFlush()
+        delegate.flush()
+    }
+}
 
 internal object KaraokeOnnxRuntime {
     private val loadLock = Any()
@@ -33,37 +572,21 @@ internal object KaraokeOnnxRuntime {
     @Volatile var shared: SharedMdxEngine? = null
         private set
 
-    private val loaderExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "karaoke-model-loader").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
-
-    val workerExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "karaoke-ai-worker").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
-
-    fun ensureLoaded(context: Context) {
-        if (shared != null || loadFailed) return
-        if (!KaraokeModelManager.isModelReady(context)) return
-        if (!loading.compareAndSet(false, true)) return
-
-        val appContext = context.applicationContext
-        loaderExecutor.execute {
-            try {
-                val file = KaraokeModelManager.modelFile(appContext)
-                if (!file.exists() || file.length() < 1_000_000L) {
-                    return@execute
-                }
+    fun ensureLoadedBlocking(context: Context): SharedMdxEngine? {
+        shared?.let { return it }
+        if (loadFailed || !KaraokeModelManager.isModelReady(context)) return null
+        synchronized(loadLock) {
+            shared?.let { return it }
+            if (loadFailed) return null
+            if (!loading.compareAndSet(false, true)) return shared
+            return try {
+                val file = KaraokeModelManager.modelFile(context.applicationContext)
+                if (!file.exists() || file.length() < 1_000_000L) return null
                 val env = OrtEnvironment.getEnvironment()
                 val cores = Runtime.getRuntime().availableProcessors()
-                // 3 threads on 8-core SoCs keeps work on big cores and reduces thermal throttling
+                // 4 threads on 8-core SoC uses the performance cluster for faster offline pre-computation
                 val threads = when {
-                    cores >= 8 -> 3
+                    cores >= 8 -> 4
                     cores >= 6 -> 3
                     else -> 2
                 }
@@ -80,17 +603,16 @@ internal object KaraokeOnnxRuntime {
                 }
                 val session = env.createSession(file.absolutePath, opts)
                 val engine = SharedMdxEngine(env, session)
-                synchronized(loadLock) {
-                    shared?.close()
-                    shared = engine
-                }
+                shared = engine
                 Timber.tag(KARAOKE_TAG).i(
                     "Karaoke ONNX ready (MLAS CPU, $threads threads): input=${engine.inputName}, " +
                         "dimF=${engine.dimF}, dimT=${engine.dimT}, nFft=${engine.nFft}, hop=${engine.hop}"
                 )
+                engine
             } catch (e: Throwable) {
                 loadFailed = true
-                Timber.tag(KARAOKE_TAG).e(e, "Failed to initialize Karaoke ONNX session, using DSP fallback")
+                Timber.tag(KARAOKE_TAG).e(e, "Failed to initialize Karaoke ONNX session")
+                null
             } finally {
                 loading.set(false)
             }
@@ -106,6 +628,10 @@ internal object KaraokeOnnxRuntime {
     }
 }
 
+// Zero-stutter AudioProcessor:
+// - Reads pre-computed AI instrumental from disk cache whenever available at current playback time.
+// - Smoothly crossfades to low-CPU STFT Spectral Center Attenuation DSP whenever AI is still preparing.
+// - Never blocks or backpressures ExoPlayer (0% stuttering, instant seeking, instant vocal slider).
 @UnstableApi
 class KaraokeAudioProcessor(
     private val context: Context,
@@ -116,53 +642,54 @@ class KaraokeAudioProcessor(
     private var buffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
     private var outputBuffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
     private var inputEnded = false
-    private var eosDispatched = false
 
-    private val generation = AtomicInteger(0)
-    private val pendingJobs = AtomicInteger(0)
-    private val readyQueue = LinkedBlockingQueue<KaraokeReadyChunk>()
-    private var currentReady: KaraokeReadyChunk? = null
-    private var currentReadyPos = 0
+    @Volatile private var activeMediaId: String? = null
+    @Volatile private var lastReportedMediaTimeUs: Long = 0L
+    @Volatile private var needsAnchor: Boolean = true
 
-    private val overlapTail = KaraokeOverlapTail(FADE_SAMPLES)
+    private var streamSamplePos: Long = 0L
+    private var smoothedVocalGain: Float = 0.15f
+    private var aiMixBlend: Float = 0f
 
-    private var activeChunkSize = 0
-    private var activeStep = 0
-    private var aiInL = FloatArray(0)
-    private var aiInR = FloatArray(0)
-    private var aiInCount = 0
-    private var aiSubmittedChunks = 0
-    private var aiActive = false
+    // Read-only cache page reader (owned exclusively by ExoPlayer playback thread)
+    private var readerSession: KaraokeCacheSession? = null
+    private var readerRaf: RandomAccessFile? = null
+    private var pageStartFrame: Long = -1L
+    private var pageFrameCount: Int = 0
+    private val pageBytes = ByteArray(READ_PAGE_FRAMES * BYTES_PER_CACHED_FRAME)
+    private val pageShorts = ByteBuffer.wrap(pageBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
-    private var smoothedVocalGain = 0.15f
+    // High-quality STFT Spectral Center Attenuation fallback (~1% CPU, bass & stereo sides 100% preserved)
+    private val spectralDsp = SpectralCenterDsp()
 
-    private val lp1 = KaraokeBiquad()
-    private val lp2 = KaraokeBiquad()
-    private val hp1 = KaraokeBiquad()
-    private val hp2 = KaraokeBiquad()
+    fun setMediaId(mediaId: String?) {
+        if (activeMediaId != mediaId) {
+            activeMediaId = mediaId
+            needsAnchor = true
+        }
+    }
+
+    internal fun onAudioBufferTimeUs(mediaTimeUs: Long) {
+        lastReportedMediaTimeUs = mediaTimeUs
+    }
+
+    internal fun onSinkFlush() {
+        needsAnchor = true
+    }
 
     fun canBypass(): Boolean {
         if (!KaraokeState.enabled || outputFormat == AudioFormat.NOT_SET) {
-            if (aiActive) {
-                resetAiStreamState()
-                aiActive = false
-            }
+            needsAnchor = true
+            aiMixBlend = 0f
             return true
         }
         return false
     }
 
-    fun isBackpressured(): Boolean {
-        if (!aiActive || inputEnded || KaraokeOnnxRuntime.shared == null) return false
-        return pendingJobs.get() + readyQueue.size >= MAX_IN_FLIGHT_CHUNKS
-    }
+    // Kept for AudioFxChainProcessor API compatibility; playback never blocks or stalls anymore
+    fun isBackpressured(): Boolean = false
 
-    fun drainReadyOutput(): ByteBuffer {
-        if (outputFormat == AudioFormat.NOT_SET) return AudioProcessor.EMPTY_BUFFER
-        val bytesPerFrame = if (inputFormat.encoding == C.ENCODING_PCM_FLOAT) 8 else 4
-        val emitted = emitMixedFrames(DRAIN_SLICE_FRAMES, bytesPerFrame)
-        return if (emitted > 0) getOutput() else AudioProcessor.EMPTY_BUFFER
-    }
+    fun drainReadyOutput(): ByteBuffer = AudioProcessor.EMPTY_BUFFER
 
     override fun configure(inputAudioFormat: AudioFormat): AudioFormat {
         val supportedEncoding = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
@@ -174,11 +701,10 @@ class KaraokeAudioProcessor(
         }
         inputFormat = inputAudioFormat
         outputFormat = inputAudioFormat
-        configureFallbackFilters(inputAudioFormat.sampleRate.toFloat())
-        resetAiStreamState()
-        if (KaraokeState.enabled) {
-            KaraokeOnnxRuntime.ensureLoaded(context)
-        }
+        spectralDsp.configure(inputAudioFormat.sampleRate.toFloat())
+        closeReader()
+        needsAnchor = true
+        aiMixBlend = 0f
         return outputFormat
     }
 
@@ -186,341 +712,163 @@ class KaraokeAudioProcessor(
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
-
-        if (KaraokeState.enabled) {
-            KaraokeOnnxRuntime.ensureLoaded(context)
-        }
-
-        val eng = KaraokeOnnxRuntime.shared
-        if (eng == null) {
-            if (remaining == 0) return
-            processFallback(inputBuffer, remaining)
-            return
-        }
-
-        if (!aiActive || activeChunkSize == 0) {
-            initAiStream(eng)
-        }
-
-        val bytesPerFrame = if (inputFormat.encoding == C.ENCODING_PCM_FLOAT) 8 else 4
-        val inputFrames = remaining / bytesPerFrame
-
-        if (inputFrames > 0) {
-            ingestFrames(inputBuffer, inputFrames, eng)
-        }
-
-        if (inputEnded && !eosDispatched) {
-            dispatchEosChunk(eng)
-        }
-
-        val inFlight = pendingJobs.get() + readyQueue.size
-        val targetEmit = when {
-            inputEnded -> EOS_DRAIN_SLICE_FRAMES
-            inFlight < TARGET_CUSHION_CHUNKS -> {
-                if (inputFrames > 0) min(inputFrames, FAST_INGEST_EMIT_FRAMES) else FAST_INGEST_EMIT_FRAMES
-            }
-            else -> if (inputFrames > 0) inputFrames else DRAIN_SLICE_FRAMES
-        }
-
-        val emitted = emitMixedFrames(targetEmit, bytesPerFrame)
-        if (emitted == 0) {
-            outputBuffer = AudioProcessor.EMPTY_BUFFER
-        }
-    }
-
-    private fun initAiStream(eng: SharedMdxEngine) {
-        resetAiStreamState()
-        val newChunkSize = eng.chunkSize
-        activeChunkSize = newChunkSize
-        activeStep = newChunkSize - 2 * MARGIN_SAMPLES
-        if (aiInL.size < newChunkSize) {
-            aiInL = FloatArray(newChunkSize)
-            aiInR = FloatArray(newChunkSize)
-        }
-        aiActive = true
-        smoothedVocalGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
-    }
-
-    private fun ingestFrames(inputBuffer: ByteBuffer, inputFrames: Int, eng: SharedMdxEngine) {
-        val isFloat = inputFormat.encoding == C.ENCODING_PCM_FLOAT
-        val keep = 2 * MARGIN_SAMPLES
-        val chunkSize = activeChunkSize
-        val step = activeStep
-
-        var remainingFrames = inputFrames
-        while (remainingFrames > 0) {
-            val take = min(remainingFrames, chunkSize - aiInCount)
-            if (isFloat) {
-                for (i in 0 until take) {
-                    aiInL[aiInCount + i] = inputBuffer.float
-                    aiInR[aiInCount + i] = inputBuffer.float
-                }
-            } else {
-                for (i in 0 until take) {
-                    aiInL[aiInCount + i] = inputBuffer.short.toFloat() * (1f / 32768f)
-                    aiInR[aiInCount + i] = inputBuffer.short.toFloat() * (1f / 32768f)
-                }
-            }
-            aiInCount += take
-            remainingFrames -= take
-
-            if (aiInCount == chunkSize) {
-                val chunkL = aiInL.copyOf(chunkSize)
-                val chunkR = aiInR.copyOf(chunkSize)
-                submitChunkJob(
-                    eng = eng,
-                    chunkL = chunkL,
-                    chunkR = chunkR,
-                    validLen = chunkSize,
-                    isEos = false,
-                    usedStep = step,
-                )
-                System.arraycopy(aiInL, step, aiInL, 0, keep)
-                System.arraycopy(aiInR, step, aiInR, 0, keep)
-                aiInCount = keep
-            }
-        }
-    }
-
-    private fun dispatchEosChunk(eng: SharedMdxEngine) {
-        eosDispatched = true
-        val minNeeded = if (aiSubmittedChunks > 0) MARGIN_SAMPLES - FADE_SAMPLES else 0
-        if (aiInCount > minNeeded) {
-            val chunkSize = activeChunkSize
-            val chunkL = FloatArray(chunkSize)
-            val chunkR = FloatArray(chunkSize)
-            System.arraycopy(aiInL, 0, chunkL, 0, aiInCount)
-            System.arraycopy(aiInR, 0, chunkR, 0, aiInCount)
-            submitChunkJob(
-                eng = eng,
-                chunkL = chunkL,
-                chunkR = chunkR,
-                validLen = aiInCount,
-                isEos = true,
-                usedStep = activeStep,
-            )
-            aiInCount = 0
-        }
-    }
-
-    private fun submitChunkJob(
-        eng: SharedMdxEngine,
-        chunkL: FloatArray,
-        chunkR: FloatArray,
-        validLen: Int,
-        isEos: Boolean,
-        usedStep: Int,
-    ) {
-        val gen = generation.get()
-        val idx = aiSubmittedChunks++
-        pendingJobs.incrementAndGet()
-
-        KaraokeOnnxRuntime.workerExecutor.execute {
-            try {
-                if (gen != generation.get()) return@execute
-                val ready = eng.processChunk(
-                    chunkL = chunkL,
-                    chunkR = chunkR,
-                    validLen = validLen,
-                    chunkIdx = idx,
-                    isEos = isEos,
-                    margin = MARGIN_SAMPLES,
-                    fade = FADE_SAMPLES,
-                    tail = overlapTail,
-                    isCancelled = { gen != generation.get() },
-                )
-                if (ready != null && ready.length > 0 && gen == generation.get()) {
-                    readyQueue.offer(ready)
-                }
-            } catch (e: Throwable) {
-                Timber.tag(KARAOKE_TAG).e(e, "ONNX inference failed on chunk #$idx, passing original audio")
-                if (gen == generation.get()) {
-                    val passthroughLen = if (idx == 0) {
-                        if (isEos) validLen else chunkL.size - MARGIN_SAMPLES - FADE_SAMPLES
-                    } else {
-                        if (isEos) (validLen - (MARGIN_SAMPLES - FADE_SAMPLES)).coerceAtLeast(0) else usedStep
-                    }
-                    if (passthroughLen > 0) {
-                        val start = if (idx == 0) 0 else MARGIN_SAMPLES - FADE_SAMPLES
-                        val ml = ShortArray(passthroughLen)
-                        val mr = ShortArray(passthroughLen)
-                        val copyLen = min(passthroughLen, (chunkL.size - start).coerceAtLeast(0))
-                        for (i in 0 until copyLen) {
-                            val sL = (chunkL[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            val sR = (chunkR[start + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            ml[i] = sL
-                            mr[i] = sR
-                        }
-                        // Pass original as both mix and instrumental so music never drops out
-                        readyQueue.offer(KaraokeReadyChunk(ml, mr, ml, mr))
-                    }
-                }
-            } finally {
-                pendingJobs.decrementAndGet()
-            }
-        }
-    }
-
-    private fun emitMixedFrames(maxFrames: Int, bytesPerFrame: Int): Int {
-        if (currentReady == null) {
-            currentReady = readyQueue.poll()
-            currentReadyPos = 0
-        }
-        if (currentReady == null) return 0
-
-        val outBytesNeeded = maxFrames * bytesPerFrame
-        if (buffer.capacity() < outBytesNeeded) {
-            buffer = ByteBuffer.allocateDirect(outBytesNeeded).order(ByteOrder.nativeOrder())
-        } else {
-            buffer.clear()
-        }
+        if (remaining == 0) return
 
         val isFloat = inputFormat.encoding == C.ENCODING_PCM_FLOAT
-        val targetGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
-        val inv16 = 1f / 32767f
-        var written = 0
+        val bytesPerFrame = if (isFloat) 8 else 4
+        val frames = remaining / bytesPerFrame
+        if (frames <= 0) return
 
-        while (written < maxFrames) {
-            var cur = currentReady
-            if (cur == null) {
-                cur = readyQueue.poll()
-                currentReady = cur
-                currentReadyPos = 0
-                if (cur == null) break
-            }
-            val avail = cur.length - currentReadyPos
-            if (avail <= 0) {
-                currentReady = null
-                currentReadyPos = 0
-                continue
-            }
-            val take = min(maxFrames - written, avail)
-            val mL = cur.mixL
-            val mR = cur.mixR
-            val iL = cur.instL
-            val iR = cur.instR
-            var pos = currentReadyPos
-            var g = smoothedVocalGain
-
-            if (isFloat) {
-                for (i in 0 until take) {
-                    g += (targetGain - g) * 0.002f
-                    val invG = 1f - g
-                    val oL = ((iL[pos] * invG + mL[pos] * g) * inv16).coerceIn(-1f, 1f)
-                    val oR = ((iR[pos] * invG + mR[pos] * g) * inv16).coerceIn(-1f, 1f)
-                    buffer.putFloat(oL)
-                    buffer.putFloat(oR)
-                    pos++
-                }
-            } else {
-                for (i in 0 until take) {
-                    g += (targetGain - g) * 0.002f
-                    val invG = 1f - g
-                    val oL = (iL[pos] * invG + mL[pos] * g).toInt().coerceIn(-32768, 32767).toShort()
-                    val oR = (iR[pos] * invG + mR[pos] * g).toInt().coerceIn(-32768, 32767).toShort()
-                    buffer.putShort(oL)
-                    buffer.putShort(oR)
-                    pos++
-                }
-            }
-            smoothedVocalGain = g
-            currentReadyPos = pos
-            written += take
-            if (currentReadyPos >= cur.length) {
-                currentReady = null
-                currentReadyPos = 0
-            }
-        }
-
-        if (written > 0) {
-            buffer.flip()
-            outputBuffer = buffer
-        }
-        return written
-    }
-
-    private fun processFallback(inputBuffer: ByteBuffer, remaining: Int) {
         if (buffer.capacity() < remaining) {
             buffer = ByteBuffer.allocateDirect(remaining).order(ByteOrder.nativeOrder())
         } else {
             buffer.clear()
         }
 
-        val targetGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
-        when (inputFormat.encoding) {
-            C.ENCODING_PCM_16BIT -> {
-                val frames = remaining / 4
-                var g = smoothedVocalGain
-                for (i in 0 until frames) {
-                    g += (targetGain - g) * 0.002f
-                    val l = inputBuffer.short.toFloat() * (1f / 32768f)
-                    val r = inputBuffer.short.toFloat() * (1f / 32768f)
-                    val mid = 0.5f * (l + r)
-                    val side = 0.5f * (l - r)
-                    val lowMid = lp2.process(lp1.process(mid))
-                    val highMid = hp2.process(hp1.process(mid))
-                    val keepMid = lowMid + highMid
-                    val newMid = keepMid + (mid - keepMid) * g
-                    buffer.putShort(((newMid + side).coerceIn(-1f, 1f) * 32767f).toInt().toShort())
-                    buffer.putShort(((newMid - side).coerceIn(-1f, 1f) * 32767f).toInt().toShort())
-                }
-                smoothedVocalGain = g
-            }
-            C.ENCODING_PCM_FLOAT -> {
-                val frames = remaining / 8
-                var g = smoothedVocalGain
-                for (i in 0 until frames) {
-                    g += (targetGain - g) * 0.002f
-                    val l = inputBuffer.float
-                    val r = inputBuffer.float
-                    val mid = 0.5f * (l + r)
-                    val side = 0.5f * (l - r)
-                    val lowMid = lp2.process(lp1.process(mid))
-                    val highMid = hp2.process(hp1.process(mid))
-                    val keepMid = lowMid + highMid
-                    val newMid = keepMid + (mid - keepMid) * g
-                    buffer.putFloat((newMid + side).coerceIn(-1f, 1f))
-                    buffer.putFloat((newMid - side).coerceIn(-1f, 1f))
-                }
-                smoothedVocalGain = g
-            }
-            else -> buffer.put(inputBuffer)
+        val sr = inputFormat.sampleRate.toLong()
+        val reportedFrame = (lastReportedMediaTimeUs * sr) / 1_000_000L
+        if (needsAnchor || abs(reportedFrame - streamSamplePos) > sr) {
+            streamSamplePos = reportedFrame.coerceAtLeast(0L)
+            needsAnchor = false
         }
+
+        val session = activeMediaId?.let { KaraokeCacheManager.getSession(it) }
+        val targetGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
+        val inv16 = 1f / 32768f
+        val invMix16 = 1f / 32767f
+
+        var g = smoothedVocalGain
+        var blend = aiMixBlend
+        var pos = streamSamplePos
+
+        for (i in 0 until frames) {
+            val inL: Float
+            val inR: Float
+            if (isFloat) {
+                inL = inputBuffer.float
+                inR = inputBuffer.float
+            } else {
+                inL = inputBuffer.short * inv16
+                inR = inputBuffer.short * inv16
+            }
+
+            g += (targetGain - g) * 0.002f
+
+            var hasAi = false
+            var aiL = 0f
+            var aiR = 0f
+            var fadeDownEarly = false
+
+            if (session != null && session.sampleRate > 0) {
+                val cacheSr = session.sampleRate.toLong()
+                val cacheFrame = if (cacheSr == sr) pos else (pos * cacheSr) / sr
+                val ready = session.readyFrames
+                if (cacheFrame in 0L until ready) {
+                    val idx = loadFrameIndex(session, cacheFrame)
+                    if (idx >= 0) {
+                        val base = idx * 4
+                        val mL = pageShorts.get(base) * invMix16
+                        val mR = pageShorts.get(base + 1) * invMix16
+                        val iL = pageShorts.get(base + 2) * invMix16
+                        val iR = pageShorts.get(base + 3) * invMix16
+                        val invG = 1f - g
+                        aiL = iL * invG + mL * g
+                        aiR = iR * invG + mR * g
+                        hasAi = true
+                        if (!session.complete && cacheFrame >= ready - FADE_MARGIN_FRAMES) {
+                            fadeDownEarly = true
+                        }
+                    }
+                }
+            }
+
+            val outL: Float
+            val outR: Float
+
+            if (hasAi && !fadeDownEarly && blend >= 0.999f) {
+                // Full AI cache active: zero DSP CPU cost!
+                blend = 1f
+                outL = aiL
+                outR = aiR
+            } else {
+                spectralDsp.processSample(inL, inR, g)
+                val dspL = spectralDsp.outL
+                val dspR = spectralDsp.outR
+                if (hasAi) {
+                    blend = if (fadeDownEarly) {
+                        (blend - BLEND_STEP).coerceAtLeast(0f)
+                    } else {
+                        (blend + BLEND_STEP).coerceAtMost(1f)
+                    }
+                    val invB = 1f - blend
+                    outL = dspL * invB + aiL * blend
+                    outR = dspR * invB + aiR * blend
+                } else {
+                    blend = 0f
+                    outL = dspL
+                    outR = dspR
+                }
+            }
+
+            if (isFloat) {
+                buffer.putFloat(outL.coerceIn(-1f, 1f))
+                buffer.putFloat(outR.coerceIn(-1f, 1f))
+            } else {
+                buffer.putShort((outL.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+                buffer.putShort((outR.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+            }
+            pos++
+        }
+
+        smoothedVocalGain = g
+        aiMixBlend = blend
+        streamSamplePos = pos
+
         buffer.flip()
         outputBuffer = buffer
     }
 
-    private fun configureFallbackFilters(sampleRate: Float) {
-        val q = (1.0 / sqrt(2.0)).toFloat()
-        lp1.setLowPass(sampleRate, 140f, q)
-        lp2.setLowPass(sampleRate, 140f, q)
-        hp1.setHighPass(sampleRate, 7000f, q)
-        hp2.setHighPass(sampleRate, 7000f, q)
-        resetFallbackFilters()
+    private fun loadFrameIndex(session: KaraokeCacheSession, frame: Long): Int {
+        if (readerSession !== session) {
+            closeReader()
+            if (!session.file.exists()) return -1
+            readerRaf = runCatching { RandomAccessFile(session.file, "r") }.getOrNull() ?: return -1
+            readerSession = session
+        }
+        val offset = frame - pageStartFrame
+        if (pageStartFrame >= 0L && offset >= 0L && offset < pageFrameCount) {
+            return offset.toInt()
+        }
+        val raf = readerRaf ?: return -1
+        val avail = (session.readyFrames - frame).coerceAtMost(READ_PAGE_FRAMES.toLong()).toInt()
+        if (avail <= 0) return -1
+        val bytesToRead = avail * BYTES_PER_CACHED_FRAME
+        return runCatching {
+            raf.seek(CACHE_HEADER_BYTES + frame * BYTES_PER_CACHED_FRAME)
+            var readTotal = 0
+            while (readTotal < bytesToRead) {
+                val n = raf.read(pageBytes, readTotal, bytesToRead - readTotal)
+                if (n <= 0) break
+                readTotal += n
+            }
+            val gotFrames = readTotal / BYTES_PER_CACHED_FRAME
+            if (gotFrames <= 0) return -1
+            pageStartFrame = frame
+            pageFrameCount = gotFrames
+            0
+        }.getOrElse { -1 }
     }
 
-    private fun resetFallbackFilters() {
-        lp1.reset(); lp2.reset(); hp1.reset(); hp2.reset()
-    }
-
-    private fun resetAiStreamState() {
-        generation.incrementAndGet()
-        readyQueue.clear()
-        currentReady = null
-        currentReadyPos = 0
-        aiInCount = 0
-        aiSubmittedChunks = 0
-        eosDispatched = false
-        activeChunkSize = 0
-        activeStep = 0
+    private fun closeReader() {
+        runCatching { readerRaf?.close() }
+        readerRaf = null
+        readerSession = null
+        pageStartFrame = -1L
+        pageFrameCount = 0
     }
 
     override fun queueEndOfStream() {
         inputEnded = true
-        val eng = KaraokeOnnxRuntime.shared
-        if (aiActive && eng != null && !eosDispatched) {
-            dispatchEosChunk(eng)
-        }
     }
 
     override fun getOutput(): ByteBuffer {
@@ -529,19 +877,15 @@ class KaraokeAudioProcessor(
         return out
     }
 
-    override fun isEnded(): Boolean {
-        if (!inputEnded || outputBuffer !== AudioProcessor.EMPTY_BUFFER) return false
-        if (!aiActive || KaraokeOnnxRuntime.shared == null) return true
-        return eosDispatched && currentReady == null && readyQueue.isEmpty() && pendingJobs.get() == 0
-    }
+    override fun isEnded(): Boolean = inputEnded && outputBuffer === AudioProcessor.EMPTY_BUFFER
 
     @Deprecated("Deprecated in Java")
     override fun flush() {
         outputBuffer = AudioProcessor.EMPTY_BUFFER
         inputEnded = false
-        resetFallbackFilters()
-        resetAiStreamState()
-        aiActive = false
+        needsAnchor = true
+        aiMixBlend = 0f
+        spectralDsp.reset()
         if (!KaraokeModelManager.isModelReady(context)) {
             KaraokeOnnxRuntime.unload()
         }
@@ -549,25 +893,155 @@ class KaraokeAudioProcessor(
 
     override fun reset() {
         flush()
+        closeReader()
         buffer = AudioProcessor.EMPTY_BUFFER
         inputFormat = AudioFormat.NOT_SET
         outputFormat = AudioFormat.NOT_SET
-        aiInL = FloatArray(0)
-        aiInR = FloatArray(0)
     }
 
     private companion object {
-        const val MARGIN_SAMPLES = 2048
-        const val FADE_SAMPLES = 1024
-        const val TARGET_CUSHION_CHUNKS = 3
-        const val MAX_IN_FLIGHT_CHUNKS = 5
-        const val DRAIN_SLICE_FRAMES = 1024
-        const val EOS_DRAIN_SLICE_FRAMES = 2048
-        const val FAST_INGEST_EMIT_FRAMES = 256
+        const val READ_PAGE_FRAMES = 4096
+        const val FADE_MARGIN_FRAMES = 1536L
+        const val BLEND_STEP = 1f / 1440f // ~30ms smooth crossfade @48kHz
     }
 }
 
-// Stores original mix and separated instrumental at full 16-bit scale
+// Fast 2048-point STFT Spectral Center Attenuation DSP (4x overlap, exact Hann^2 COLA = 1.5):
+// Suppresses strictly centered vocal bins in 150Hz..7.5kHz while preserving 100% of bass & stereo sides.
+private class SpectralCenterDsp {
+    private val n = 2048
+    private val half = n / 2
+    private val hop = 512
+    private val invCola = 1f / 1.5f
+
+    private val fft = FastMixedRadixFft(n)
+    private val window = FloatArray(n) { i -> (0.5 * (1.0 - cos(2.0 * PI * i / n))).toFloat() }
+    private val bandWeight = FloatArray(half + 1)
+
+    private val inL = FloatArray(n)
+    private val inR = FloatArray(n)
+    private val olaL = FloatArray(n)
+    private val olaR = FloatArray(n)
+    private val readyL = FloatArray(hop)
+    private val readyR = FloatArray(hop)
+    private val zRe = FloatArray(n)
+    private val zIm = FloatArray(n)
+    private var readyPos = 0
+
+    var outL: Float = 0f
+        private set
+    var outR: Float = 0f
+        private set
+
+    fun configure(sampleRate: Float) {
+        val binHz = sampleRate / n.toFloat()
+        for (f in 0..half) {
+            val hz = f * binHz
+            bandWeight[f] = when {
+                hz < 150f -> 0f
+                hz < 260f -> {
+                    val t = (hz - 150f) / 110f
+                    (0.5 * (1.0 - cos(PI * t))).toFloat()
+                }
+                hz <= 4200f -> 1f
+                hz < 7500f -> {
+                    val t = (hz - 4200f) / 3300f
+                    (0.5 * (1.0 + cos(PI * t))).toFloat()
+                }
+                else -> 0f
+            }
+        }
+        reset()
+    }
+
+    fun reset() {
+        inL.fill(0f)
+        inR.fill(0f)
+        olaL.fill(0f)
+        olaR.fill(0f)
+        readyL.fill(0f)
+        readyR.fill(0f)
+        readyPos = 0
+        outL = 0f
+        outR = 0f
+    }
+
+    fun processSample(xL: Float, xR: Float, vocalLevel: Float) {
+        outL = readyL[readyPos]
+        outR = readyR[readyPos]
+        inL[n - hop + readyPos] = xL
+        inR[n - hop + readyPos] = xR
+        readyPos++
+        if (readyPos == hop) {
+            processFrame(vocalLevel)
+            readyPos = 0
+        }
+    }
+
+    private fun processFrame(vocalLevel: Float) {
+        for (i in 0 until n) {
+            val w = window[i]
+            zRe[i] = inL[i] * w
+            zIm[i] = inR[i] * w
+        }
+        fft.transform(zRe, zIm, inverse = false)
+
+        val remove = 1f - vocalLevel.coerceIn(0f, 1f)
+        if (remove > 1e-4f) {
+            for (f in 1 until half) {
+                val bw = bandWeight[f]
+                if (bw <= 0f) continue
+                val nf = n - f
+                val lr = 0.5f * (zRe[f] + zRe[nf])
+                val li = 0.5f * (zIm[f] - zIm[nf])
+                val rr = 0.5f * (zIm[f] + zIm[nf])
+                val ri = 0.5f * (-zRe[f] + zRe[nf])
+
+                val mr = 0.5f * (lr + rr)
+                val mi = 0.5f * (li + ri)
+                val sr = 0.5f * (lr - rr)
+                val si = 0.5f * (li - ri)
+
+                val midE = mr * mr + mi * mi
+                val sideE = sr * sr + si * si
+                val ratio = midE / (midE + sideE + 1e-12f)
+                if (ratio > 0.52f) {
+                    val norm = ((ratio - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                    val mask = norm * norm * bw
+                    val gain = 1f - mask * remove
+                    val nmr = mr * gain
+                    val nmi = mi * gain
+                    val olr = nmr + sr
+                    val oli = nmi + si
+                    val orr = nmr - sr
+                    val ori = nmi - si
+                    zRe[f] = olr - ori
+                    zIm[f] = oli + orr
+                    zRe[nf] = olr + ori
+                    zIm[nf] = -oli + orr
+                }
+            }
+        }
+
+        fft.transform(zRe, zIm, inverse = true)
+        for (i in 0 until n) {
+            val w = window[i]
+            olaL[i] += zRe[i] * w
+            olaR[i] += zIm[i] * w
+        }
+        for (i in 0 until hop) {
+            readyL[i] = olaL[i] * invCola
+            readyR[i] = olaR[i] * invCola
+        }
+        System.arraycopy(olaL, hop, olaL, 0, n - hop)
+        System.arraycopy(olaR, hop, olaR, 0, n - hop)
+        olaL.fill(0f, n - hop, n)
+        olaR.fill(0f, n - hop, n)
+        System.arraycopy(inL, hop, inL, 0, n - hop)
+        System.arraycopy(inR, hop, inR, 0, n - hop)
+    }
+}
+
 internal class KaraokeReadyChunk(
     val mixL: ShortArray,
     val mixR: ShortArray,
@@ -588,47 +1062,6 @@ internal class KaraokeOverlapTail(fade: Int) {
         mixR.fill(0f)
         instL.fill(0f)
         instR.fill(0f)
-    }
-}
-
-private class KaraokeBiquad {
-    private var b0 = 0f; private var b1 = 0f; private var b2 = 0f
-    private var a1 = 0f; private var a2 = 0f
-    private var x1 = 0f; private var x2 = 0f; private var y1 = 0f; private var y2 = 0f
-
-    fun setLowPass(sr: Float, fc: Float, q: Float) {
-        val w = (2.0 * PI * fc / sr).toFloat()
-        val c = cos(w)
-        val alpha = sin(w) / (2f * q)
-        val a0 = 1f + alpha
-        b0 = ((1f - c) * 0.5f) / a0
-        b1 = (1f - c) / a0
-        b2 = ((1f - c) * 0.5f) / a0
-        a1 = (-2f * c) / a0
-        a2 = (1f - alpha) / a0
-    }
-
-    fun setHighPass(sr: Float, fc: Float, q: Float) {
-        val w = (2.0 * PI * fc / sr).toFloat()
-        val c = cos(w)
-        val alpha = sin(w) / (2f * q)
-        val a0 = 1f + alpha
-        b0 = ((1f + c) * 0.5f) / a0
-        b1 = (-(1f + c)) / a0
-        b2 = ((1f + c) * 0.5f) / a0
-        a1 = (-2f * c) / a0
-        a2 = (1f - alpha) / a0
-    }
-
-    fun process(x: Float): Float {
-        val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-        x2 = x1; x1 = x
-        y2 = y1; y1 = y
-        return y
-    }
-
-    fun reset() {
-        x1 = 0f; x2 = 0f; y1 = 0f; y2 = 0f
     }
 }
 
@@ -663,7 +1096,6 @@ internal class SharedMdxEngine(
     private val instL: FloatArray
     private val instR: FloatArray
 
-    // UVR_MDXNET_KARA_2 outputs INSTRUMENTAL by default (verified via sub-bass energy)
     private var modelOutputsVocals = false
     private var polarityLocked = false
     private val compensate = 1.035f
@@ -733,7 +1165,6 @@ internal class SharedMdxEngine(
         val p2 = 2 * planeSize
         val p3 = 3 * planeSize
 
-        // 1. Forward stereo STFT (packed L + j*R)
         for (t in 0 until dimT) {
             val base = t * hop - pad
             for (i in 0 until nFft) {
@@ -757,7 +1188,6 @@ internal class SharedMdxEngine(
         val tStft = System.nanoTime()
         if (closed || isCancelled()) return null
 
-        // 2. ONNX MDX-Net inference
         inDirectBuf.clear()
         inDirectBuf.put(inArr)
         inDirectBuf.flip()
@@ -774,7 +1204,6 @@ internal class SharedMdxEngine(
         val tOnnx = System.nanoTime()
         if (closed || isCancelled()) return null
 
-        // 3. Auto-verify stem polarity via sub-bass bins 5..18
         if (!polarityLocked) {
             var bassOut = 0.0
             var bassRes = 0.0
@@ -809,7 +1238,6 @@ internal class SharedMdxEngine(
             }
         }
 
-        // 4. Inverse stereo STFT
         accL.fill(0f)
         accR.fill(0f)
         val half = nFft / 2
@@ -841,7 +1269,6 @@ internal class SharedMdxEngine(
             }
         }
 
-        // Compute instrumental directly
         if (modelOutputsVocals) {
             for (i in 0 until chunkSize) {
                 val scale = invWsum[i] * compensate
@@ -858,7 +1285,7 @@ internal class SharedMdxEngine(
 
         val tEnd = System.nanoTime()
         Timber.tag(KARAOKE_TAG).i(
-            "ONNX chunk #$chunkIdx hop=$hop stft=${(tStft - t0) / 1_000_000L}ms " +
+            "BG ONNX chunk #$chunkIdx stft=${(tStft - t0) / 1_000_000L}ms " +
                 "onnx=${(tOnnx - tStft) / 1_000_000L}ms istft=${(tEnd - tOnnx) / 1_000_000L}ms " +
                 "total=${(tEnd - t0) / 1_000_000L}ms"
         )
