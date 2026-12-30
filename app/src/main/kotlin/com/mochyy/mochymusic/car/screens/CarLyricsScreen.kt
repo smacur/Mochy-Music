@@ -147,3 +147,4 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
         const val ContextLinesBefore = 0
     }
 }
+
