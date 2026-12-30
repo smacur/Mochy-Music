@@ -27,10 +27,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.MicNone
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.border
 import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -586,108 +590,6 @@ fun LyricsScreen(
 
                     .clickable { if (immersive) immersive = false else onClose() }
             )
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (karaokeEnabled) Color.White.copy(alpha = 0.24f)
-                        else Color.White.copy(alpha = 0.10f)
-                    )
-                    .clickable {
-                        val next = !karaokeEnabled
-                        onKaraokeEnabledChange(next)
-                        KaraokeState.update(next, karaokeVocalLevel)
-                        showKaraokeSlider = next
-                    },
-            ) {
-                Icon(
-                    imageVector = if (karaokeEnabled) Icons.Rounded.Mic else Icons.Rounded.MicNone,
-                    contentDescription = "Tryb Karaoke",
-                    tint = if (karaokeEnabled) Color.White else Color.White.copy(alpha = 0.7f),
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = karaokeEnabled && showKaraokeSlider) {
-            val activeId = mediaMetadata?.id
-            val cacheForSong = karaokeCacheState
-            val statusText = when {
-                karaokeModelStatus !is KaraokeModelManager.Status.Ready ->
-                    "Tryb płynny DSP • pobierz model AI w ustawieniach"
-                cacheForSong is KaraokeCacheState.Ready && cacheForSong.mediaId == activeId ->
-                    "Podkład AI gotowy • 0% zacięć"
-                cacheForSong is KaraokeCacheState.Preparing && cacheForSong.mediaId == activeId ->
-                    "Przygotowywanie AI: ${(cacheForSong.progress * 100f).roundToInt()}% (gra tryb DSP)"
-                cacheForSong is KaraokeCacheState.Error && cacheForSong.mediaId == activeId ->
-                    "Tryb płynny DSP (nie udało się zdekodować AI)"
-                else ->
-                    "Uruchamianie podkładu AI w tle…"
-            }
-            val preparingProgress = (cacheForSong as? KaraokeCacheState.Preparing)
-                ?.takeIf { it.mediaId == activeId }
-                ?.progress
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = LyricsHeaderArtX, vertical = 4.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black.copy(alpha = 0.35f))
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                        modifier = Modifier.width(74.dp),
-                    )
-                    Slider(
-                        value = karaokeVocalLevel,
-                        onValueChange = { value ->
-                            onKaraokeVocalLevelChange(value)
-                            KaraokeState.update(karaokeEnabled, value)
-                        },
-                        valueRange = 0f..1f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = Color.White,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                        ),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.78f),
-                )
-                if (preparingProgress != null) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        progress = { preparingProgress },
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.2f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                    )
-                }
-            }
         }
 
         val listPadding = remember { LyricsListPadding() }
@@ -947,6 +849,124 @@ fun LyricsScreen(
                 }
             }
 
+            // Bottom karaoke controls: custom karaoke mic icon at bottom-right + compact vocal slider expanding beside it
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .fillMaxWidth()
+                    .padding(horizontal = LyricsHeaderArtX, vertical = 10.dp),
+            ) {
+                AnimatedVisibility(
+                    visible = karaokeEnabled && showKaraokeSlider,
+                    enter = fadeIn(tween(200)) + expandHorizontally(tween(220), expandFrom = Alignment.End),
+                    exit = fadeOut(tween(180)) + shrinkHorizontally(tween(200), shrinkTowards = Alignment.End),
+                    modifier = Modifier.weight(1f, fill = false),
+                ) {
+                    val activeId = mediaMetadata?.id
+                    val cacheForSong = karaokeCacheState
+                    val statusText = when {
+                        karaokeModelStatus !is KaraokeModelManager.Status.Ready ->
+                            "Tryb DSP • pobierz model AI w ustawieniach"
+                        cacheForSong is KaraokeCacheState.Ready && cacheForSong.mediaId == activeId ->
+                            "Podkład AI gotowy • 0% zacięć"
+                        cacheForSong is KaraokeCacheState.Preparing && cacheForSong.mediaId == activeId ->
+                            "AI: ${(cacheForSong.progress * 100f).roundToInt()}% (gra tryb DSP)"
+                        cacheForSong is KaraokeCacheState.Error && cacheForSong.mediaId == activeId ->
+                            "Tryb płynny DSP (błąd dekodowania AI)"
+                        else ->
+                            "Przygotowywanie podkładu AI…"
+                    }
+                    val preparingProgress = (cacheForSong as? KaraokeCacheState.Preparing)
+                        ?.takeIf { it.mediaId == activeId }
+                        ?.progress
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 10.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                modifier = Modifier.width(72.dp),
+                            )
+                            Slider(
+                                value = karaokeVocalLevel,
+                                onValueChange = { value ->
+                                    onKaraokeVocalLevelChange(value)
+                                    KaraokeState.update(karaokeEnabled, value)
+                                },
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp),
+                            )
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (preparingProgress != null) {
+                            Spacer(modifier = Modifier.height(5.dp))
+                            LinearProgressIndicator(
+                                progress = { preparingProgress },
+                                color = Color.White,
+                                trackColor = Color.White.copy(alpha = 0.2f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (karaokeEnabled) Color.White.copy(alpha = 0.28f)
+                            else Color.Black.copy(alpha = 0.36f)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (karaokeEnabled) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.16f),
+                            shape = CircleShape,
+                        )
+                        .clickable {
+                            val next = !karaokeEnabled
+                            onKaraokeEnabledChange(next)
+                            KaraokeState.update(next, karaokeVocalLevel)
+                            showKaraokeSlider = next
+                        },
+                ) {
+                    Icon(
+                        imageVector = KaraokeMicIcon,
+                        contentDescription = "Tryb Karaoke",
+                        tint = if (karaokeEnabled) Color.White else Color.White.copy(alpha = 0.80f),
+                        modifier = Modifier.size(25.dp),
+                    )
+                }
+            }
+
             // repeat and like now sit under the playback timestamps in the bottom sheet player, next to the song info row's own pair
         }
 
@@ -1141,4 +1161,63 @@ internal fun LyricsLoadingDots(
             )
         }
     }
+}
+
+// Custom stage karaoke microphone with diagonal grille band and sparkles (Apple Music Sing style)
+private val KaraokeMicIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "KaraokeMic",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        // Upper-right mesh dome of stage microphone
+        path(fill = SolidColor(Color.White)) {
+            moveTo(12.65f, 5.33f)
+            arcTo(4.3f, 4.3f, 0f, false, true, 18.67f, 11.35f)
+            close()
+        }
+        // Lower-left collar of microphone head
+        path(fill = SolidColor(Color.White)) {
+            moveTo(17.75f, 12.27f)
+            arcTo(4.3f, 4.3f, 0f, false, true, 11.73f, 6.25f)
+            close()
+        }
+        // Tapered handheld shaft with rounded bottom-left end
+        path(fill = SolidColor(Color.White)) {
+            moveTo(11.28f, 10.25f)
+            lineTo(13.75f, 12.72f)
+            lineTo(7.10f, 18.24f)
+            arcTo(0.95f, 0.95f, 0f, false, true, 5.76f, 16.90f)
+            close()
+        }
+        // Large 4-point karaoke sparkle (top-left)
+        path(fill = SolidColor(Color.White)) {
+            moveTo(6.50f, 3.30f)
+            quadTo(6.85f, 6.15f, 9.70f, 6.50f)
+            quadTo(6.85f, 6.85f, 6.50f, 9.70f)
+            quadTo(6.15f, 6.85f, 3.30f, 6.50f)
+            quadTo(6.15f, 6.15f, 6.50f, 3.30f)
+            close()
+        }
+        // Medium 4-point sparkle (bottom-right)
+        path(fill = SolidColor(Color.White)) {
+            moveTo(18.20f, 15.00f)
+            quadTo(18.48f, 17.22f, 20.70f, 17.50f)
+            quadTo(18.48f, 17.78f, 18.20f, 20.00f)
+            quadTo(17.92f, 17.78f, 15.70f, 17.50f)
+            quadTo(17.92f, 17.22f, 18.20f, 15.00f)
+            close()
+        }
+        // Small accent sparkle (right)
+        path(fill = SolidColor(Color.White)) {
+            moveTo(20.20f, 12.45f)
+            quadTo(20.36f, 13.64f, 21.55f, 13.80f)
+            quadTo(20.36f, 13.96f, 20.20f, 15.15f)
+            quadTo(20.04f, 13.96f, 18.85f, 13.80f)
+            quadTo(20.04f, 13.64f, 20.20f, 12.45f)
+            close()
+        }
+    }.build()
 }
