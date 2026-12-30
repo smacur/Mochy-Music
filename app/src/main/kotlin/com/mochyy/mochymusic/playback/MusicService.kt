@@ -1867,40 +1867,41 @@ class MusicService :
             getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
         }
 
+        val mediaVibrationAttributes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            android.os.VibrationAttributes.Builder()
+                .setUsage(android.os.VibrationAttributes.USAGE_MEDIA)
+                .build()
+        } else null
+
         hapticAudioProcessor = HapticAudioProcessor { amplitude, isBassKick ->
             scope.launch(Dispatchers.Default) {
-                delay(150)
+                delay(120)
                 try {
                     if (hapticVibrator.hasVibrator()) {
-                        val scale = (amplitude / 255f).coerceIn(0.01f, 1f)
-
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            if (isBassKick && hapticVibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)) {
-
-                                val effect = VibrationEffect.startComposition()
-                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, scale)
-                                    .compose()
-                                hapticVibrator.vibrate(effect)
-                            } else if (hapticVibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)) {
-
-                                val effect = VibrationEffect.startComposition()
-                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, scale)
-                                    .compose()
-                                hapticVibrator.vibrate(effect)
-                            } else if (hapticVibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)) {
-                                val effect = VibrationEffect.startComposition()
-                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, scale)
-                                    .compose()
-                                hapticVibrator.vibrate(effect)
-                            } else if (hapticVibrator.hasAmplitudeControl()) {
-                                hapticVibrator.vibrate(VibrationEffect.createOneShot(20, amplitude))
+                        val amp = amplitude.coerceIn(1, 255)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hapticVibrator.hasAmplitudeControl()) {
+                            // Full-power LRA pulse (45-62ms on bass kicks, 32-42ms on continuous body) instead of tiny 10ms UI clicks
+                            val durationMs = if (isBassKick) {
+                                45L + (amp * 18L) / 255L
+                            } else {
+                                30L + (amp * 14L) / 255L
                             }
-                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hapticVibrator.hasAmplitudeControl()) {
-                            hapticVibrator.vibrate(VibrationEffect.createOneShot(20, amplitude))
+                            val effect = VibrationEffect.createOneShot(durationMs, amp)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mediaVibrationAttributes != null) {
+                                hapticVibrator.vibrate(effect, mediaVibrationAttributes)
+                            } else {
+                                hapticVibrator.vibrate(effect)
+                            }
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isBassKick) {
+                            val effect = VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mediaVibrationAttributes != null) {
+                                hapticVibrator.vibrate(effect, mediaVibrationAttributes)
+                            } else {
+                                hapticVibrator.vibrate(effect)
+                            }
                         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O && isBassKick) {
-                            // android 7 has no vibration effect so it gets a plain buzz on the kick, newer phones withot amplitude control stay silent
                             @Suppress("DEPRECATION")
-                            hapticVibrator.vibrate(20)
+                            hapticVibrator.vibrate(40)
                         }
                     }
                 } catch (e: Exception) {
