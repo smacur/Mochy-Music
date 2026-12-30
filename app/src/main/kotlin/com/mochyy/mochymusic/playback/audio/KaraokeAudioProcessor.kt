@@ -231,7 +231,7 @@ object KaraokeCacheManager {
         evictOldCacheFiles(context, cacheFile)
 
         var tempSourceFile: File? = null
-        var decoder: SoftwareFirstPcmDecoder? = null
+        var decoder: KaraokePcmDecoder? = null
         var writerRaf: RandomAccessFile? = null
 
         try {
@@ -248,7 +248,7 @@ object KaraokeCacheManager {
                 Uri.fromFile(srcFile)
             }
 
-            val dec = SoftwareFirstPcmDecoder(context, sourceUri)
+            val dec = KaraokePcmDecoder(context, sourceUri)
             decoder = dec
             val firstPiece = dec.read(isCancelled) ?: throw IllegalStateException("No audio decoded")
             if (isCancelled()) return
@@ -270,12 +270,12 @@ object KaraokeCacheManager {
             )
             sessions[mediaId] = cacheSession
 
-            val spleeter = SpleeterVocalsSeparator(sessionHolder.env, sessionHolder.session)
-            val backResampler = SincResampler(2, SpleeterVocalsSeparator.RATE, sampleRate)
-            val reader = AsyncPieceReader(
+            val spleeter = KaraokeSpleeterSeparator(sessionHolder.env, sessionHolder.session)
+            val backResampler = KaraokeSincResampler(2, KaraokeSpleeterSeparator.RATE, sampleRate)
+            val reader = KaraokePieceReader(
                 dec = dec,
                 first = firstPiece,
-                toModel = SincResampler(2, sampleRate, SpleeterVocalsSeparator.RATE),
+                toModel = KaraokeSincResampler(2, sampleRate, KaraokeSpleeterSeparator.RATE),
                 isCancelled = isCancelled,
             )
 
@@ -468,7 +468,7 @@ class KaraokeTimestampAudioSink(
     }
 }
 
-internal class SpleeterSessionHolder(
+internal class KaraokeSpleeterSession(
     val env: OrtEnvironment,
     val session: OrtSession,
 ) {
@@ -481,10 +481,10 @@ internal object KaraokeOnnxRuntime {
     private val loadLock = Any()
     private val loading = AtomicBoolean(false)
     @Volatile private var loadFailed = false
-    @Volatile var shared: SpleeterSessionHolder? = null
+    @Volatile var shared: KaraokeSpleeterSession? = null
         private set
 
-    fun ensureLoadedBlocking(context: Context): SpleeterSessionHolder? {
+    fun ensureLoadedBlocking(context: Context): KaraokeSpleeterSession? {
         shared?.let { return it }
         if (loadFailed || !KaraokeModelManager.isModelReady(context)) return null
         synchronized(loadLock) {
@@ -508,7 +508,7 @@ internal object KaraokeOnnxRuntime {
                     runCatching { addConfigEntry("session.set_denormal_as_zero", "1") }
                 }
                 val session = env.createSession(file.absolutePath, opts)
-                val holder = SpleeterSessionHolder(env, session)
+                val holder = KaraokeSpleeterSession(env, session)
                 shared = holder
                 Timber.tag(KARAOKE_TAG).i(
                     "Spleeter FP16 ONNX ready ($threads threads): input=${session.inputNames.firstOrNull()}"
@@ -580,7 +580,7 @@ class KaraokeAudioProcessor(
     private val pageShorts = ByteBuffer.wrap(pageBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
     // Instant, 0ms-wait Spectral Center Attenuation DSP fallback (~1% CPU)
-    private val spectralDsp = SpectralCenterDsp()
+    private val spectralDsp = KaraokeSpectralCenterDsp()
 
     fun setMediaId(mediaId: String?) {
         if (activeMediaId != mediaId) {
@@ -948,7 +948,7 @@ class KaraokeAudioProcessor(
 
         var size = 1
         while (size < span) size = size shl 1
-        val fft = Radix4Fft(size)
+        val fft = KaraokeRadix4Fft(size)
         val ar = DoubleArray(size)
         val ai = DoubleArray(size)
         val br = DoubleArray(size)
@@ -1071,7 +1071,7 @@ class KaraokeAudioProcessor(
 
 // Software-first MediaCodec decoder (mirrors Prism's PcmDecoder):
 // Prefers Android software codecs (c2.android.*, OMX.google.*) so background decoding never steals ExoPlayer's hardware decoder.
-private class SoftwareFirstPcmDecoder(context: Context, uri: Uri) : AutoCloseable {
+private class KaraokePcmDecoder(context: Context, uri: Uri) : AutoCloseable {
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
     private val info = MediaCodec.BufferInfo()
@@ -1281,10 +1281,10 @@ private class SoftwareFirstPcmDecoder(context: Context, uri: Uri) : AutoCloseabl
 }
 
 // Decodes and resamples to 44.1kHz on its own background thread ahead of Spleeter inference
-private class AsyncPieceReader(
-    private val dec: SoftwareFirstPcmDecoder,
+private class KaraokePieceReader(
+    private val dec: KaraokePcmDecoder,
     first: FloatArray,
-    private val toModel: SincResampler,
+    private val toModel: KaraokeSincResampler,
     private val isCancelled: () -> Boolean,
 ) {
     private val queue = ArrayBlockingQueue<FloatArray>(AHEAD)
@@ -1338,11 +1338,11 @@ private class AsyncPieceReader(
 // Deezer Spleeter 2-stems FP16 vocals separator (sherpa-onnx export, Prism LIGHT architecture):
 // - 44.1kHz stereo, N_FFT=4096, HOP=1024, BINS=1024, FRAMES=512 (~11.9s per ONNX call)
 // - Parallel 4-thread Radix-4 STFT/iSTFT + exact phase-preserving soft vocal mask + top-band extension
-private class SpleeterVocalsSeparator(
+private class KaraokeSpleeterSeparator(
     private val env: OrtEnvironment,
     private val vocalsSession: OrtSession,
 ) {
-    private val fft = Radix4Fft(N_FFT)
+    private val fft = KaraokeRadix4Fft(N_FFT)
     private val window = DoubleArray(N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / N_FFT) }
     private val inputName = vocalsSession.inputNames.first()
 
@@ -1591,13 +1591,13 @@ private class SpleeterVocalsSeparator(
 
 // Fast 2048-point STFT Spectral Center Attenuation DSP (4x overlap, exact Hann^2 COLA = 1.5):
 // Instant 0ms fallback while Spleeter finishes chunk #0 or locks cross-correlation alignment.
-private class SpectralCenterDsp {
+private class KaraokeSpectralCenterDsp {
     private val n = 2048
     private val half = n / 2
     private val hop = 512
     private val invCola = 1f / 1.5f
 
-    private val fft = Radix4Fft(n)
+    private val fft = KaraokeRadix4Fft(n)
     private val window = DoubleArray(n) { i -> 0.5 * (1.0 - cos(2.0 * PI * i / n)) }
     private val bandWeight = FloatArray(half + 1)
 
@@ -1718,7 +1718,7 @@ private class SpectralCenterDsp {
 }
 
 // In-place Radix-4 complex FFT (power-of-two sizes; 6 passes for 4096 instead of 12)
-private class Radix4Fft(val n: Int) {
+private class KaraokeRadix4Fft(val n: Int) {
     init { require(n >= 2 && (n and (n - 1)) == 0) { "FFT size must be a power of two" } }
 
     private val levels = Integer.numberOfTrailingZeros(n)
@@ -1794,7 +1794,7 @@ private class Radix4Fft(val n: Int) {
 }
 
 // Streaming zero-phase Kaiser-windowed polyphase sinc resampler (exact sample alignment for vocal subtraction)
-private class SincResampler(private val channels: Int, private val from: Int, private val to: Int) {
+private class KaraokeSincResampler(private val channels: Int, private val from: Int, private val to: Int) {
     private val ratio = from.toDouble() / to
     private val cutoff = minOf(1.0, to.toDouble() / from)
     private val reach = (ZEROS / cutoff).toInt() + 1
