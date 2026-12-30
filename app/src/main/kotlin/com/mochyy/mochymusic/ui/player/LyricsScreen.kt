@@ -31,10 +31,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicNone
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import com.mochyy.mochymusic.constants.KaraokeEnabledKey
 import com.mochyy.mochymusic.constants.KaraokeVocalLevelKey
+import com.mochyy.mochymusic.playback.audio.KaraokeCacheManager
+import com.mochyy.mochymusic.playback.audio.KaraokeCacheState
+import com.mochyy.mochymusic.playback.audio.KaraokeModelManager
 import com.mochyy.mochymusic.playback.audio.KaraokeState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -261,7 +265,12 @@ fun LyricsScreen(
     val (romanizeAsMain) = rememberPreference(com.mochyy.mochymusic.constants.LyricsRomanizeAsMainKey, defaultValue = false)
     val (karaokeEnabled, onKaraokeEnabledChange) = rememberPreference(KaraokeEnabledKey, defaultValue = false)
     val (karaokeVocalLevel, onKaraokeVocalLevelChange) = rememberPreference(KaraokeVocalLevelKey, defaultValue = 0.15f)
-    var showKaraokeSlider by remember { mutableStateOf(false) }
+    var showKaraokeSlider by remember { mutableStateOf(karaokeEnabled) }
+    val karaokeCacheState by KaraokeCacheManager.state.collectAsState()
+    val karaokeModelStatus by KaraokeModelManager.status.collectAsState()
+    LaunchedEffect(karaokeEnabled) {
+        if (karaokeEnabled) showKaraokeSlider = true
+    }
 
     LaunchedEffect(mediaMetadata?.id) {
         mediaMetadata?.let(viewModel::ensureLyricsLoaded)
@@ -606,42 +615,78 @@ fun LyricsScreen(
         }
 
         AnimatedVisibility(visible = karaokeEnabled && showKaraokeSlider) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            val activeId = mediaMetadata?.id
+            val cacheForSong = karaokeCacheState
+            val statusText = when {
+                karaokeModelStatus !is KaraokeModelManager.Status.Ready ->
+                    "Tryb płynny DSP • pobierz model AI w ustawieniach"
+                cacheForSong is KaraokeCacheState.Ready && cacheForSong.mediaId == activeId ->
+                    "Podkład AI gotowy • 0% zacięć"
+                cacheForSong is KaraokeCacheState.Preparing && cacheForSong.mediaId == activeId ->
+                    "Przygotowywanie AI: ${(cacheForSong.progress * 100f).roundToInt()}% (gra tryb DSP)"
+                cacheForSong is KaraokeCacheState.Error && cacheForSong.mediaId == activeId ->
+                    "Tryb płynny DSP (nie udało się zdekodować AI)"
+                else ->
+                    "Uruchamianie podkładu AI w tle…"
+            }
+            val preparingProgress = (cacheForSong as? KaraokeCacheState.Preparing)
+                ?.takeIf { it.mediaId == activeId }
+                ?.progress
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = LyricsHeaderArtX, vertical = 4.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.Black.copy(alpha = 0.35f))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier.width(74.dp),
+                    )
+                    Slider(
+                        value = karaokeVocalLevel,
+                        onValueChange = { value ->
+                            onKaraokeVocalLevelChange(value)
+                            KaraokeState.update(karaokeEnabled, value)
+                        },
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
-                    text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    modifier = Modifier.width(74.dp),
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.78f),
                 )
-                Slider(
-                    value = karaokeVocalLevel,
-                    onValueChange = { value ->
-                        onKaraokeVocalLevelChange(value)
-                        KaraokeState.update(karaokeEnabled, value)
-                    },
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
+                if (preparingProgress != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { preparingProgress },
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                    )
+                }
             }
         }
 
