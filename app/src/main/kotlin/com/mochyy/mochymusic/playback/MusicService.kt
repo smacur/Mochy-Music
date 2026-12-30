@@ -439,6 +439,7 @@ class MusicService :
         secondaryPlayer = null
         old.removeListener(secondaryPlayerListener)
         playerCrossmixProcessors.remove(old)
+        playerKaraokeProcessors.remove(old)
         playerSilenceProcessors.remove(old)
         playerReplayGain.remove(old)
         playerTrackLevels.remove(old)
@@ -921,6 +922,7 @@ class MusicService :
     // each player's equaliser, so it's unregistered when that player goes (crossfades make many)
     private val playerEqProcessors = HashMap<Player, CustomEqualizerAudioProcessor>()
     private val playerCrossmixProcessors = HashMap<Player, CrossmixTransitionAudioProcessor>()
+    private val playerKaraokeProcessors = HashMap<Player, com.mochyy.mochymusic.playback.audio.KaraokeAudioProcessor>()
     // each player's ear for the visualizer; weak, so a player let go takes its own with it
     private val playerSpectra = java.util.WeakHashMap<Player, com.mochyy.mochymusic.playback.audio.AudioSpectrum>()
 
@@ -1706,6 +1708,7 @@ class MusicService :
             .distinctUntilChanged()
             .collect(scope) { (enabled, level) ->
                 com.mochyy.mochymusic.playback.audio.KaraokeState.update(enabled, level)
+                triggerKaraokeCacheForCurrent()
             }
 
         dataStore.data
@@ -1917,6 +1920,8 @@ class MusicService :
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
+        val karaokeProcessor = com.mochyy.mochymusic.playback.audio.KaraokeAudioProcessor(applicationContext)
+
         val chainProcessor = com.mochyy.mochymusic.playback.audio.AudioFxChainProcessor(
             eq = eqProcessor,
             mixer = mixerProcessor,
@@ -1929,13 +1934,13 @@ class MusicService :
             silence = silenceProcessor,
             haptic = hapticAudioProcessor,
             crossmix = crossmixProcessor,
-            karaoke = com.mochyy.mochymusic.playback.audio.KaraokeAudioProcessor(applicationContext),
+            karaoke = karaokeProcessor,
         )
 
         val player = ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory ?: createMediaSourceFactory())
-            .setRenderersFactory(createRenderersFactory(chainProcessor, crossmixProcessor, replayGain, trackLevel, spectrum, inspector, mixerProcessor))
+            .setRenderersFactory(createRenderersFactory(chainProcessor, crossmixProcessor, replayGain, trackLevel, spectrum, inspector, mixerProcessor, karaokeProcessor))
             .setHandleAudioBecomingNoisy(true)
             // local wake lock keeps background audio smooth without locking the wifi radio out of power-save mode
             .setWakeMode(C.WAKE_MODE_LOCAL)
@@ -1953,6 +1958,7 @@ class MusicService :
                 // a mix's next song gets its level before it's heard, not when it takes over
                 if (player !== this@MusicService.player) updateTrackLevel(player)
                 val mediaId = player.currentMediaItem?.mediaId
+                karaokeProcessor.setMediaId(mediaId)
                 chainProcessor.providerId = if (player === qualityUpgrader.standby) {
                     upgradeProvider
                 } else mediaId?.let { playingFrom.value[it]?.providerId }
@@ -1976,6 +1982,7 @@ class MusicService :
         playerTrackLevels[player] = trackLevel
         playerSilenceProcessors[player] = silenceProcessor
         playerCrossmixProcessors[player] = crossmixProcessor
+        playerKaraokeProcessors[player] = karaokeProcessor
         playerSpectra[player] = spectrum
         playerEqProcessors[player] = eqProcessor
         playerInspectors[player] = inspector
@@ -3782,6 +3789,30 @@ class MusicService :
         }
     }
 
+    private fun triggerKaraokeCacheForCurrent() {
+        if (!isPlayerReady.value) return
+        val item = player.currentMediaItem
+        val mediaId = item?.mediaId
+        playerKaraokeProcessors[player]?.setMediaId(mediaId)
+        if (!com.mochyy.mochymusic.playback.audio.KaraokeState.enabled || item == null || mediaId == null) {
+            com.mochyy.mochymusic.playback.audio.KaraokeCacheManager.cancelActive()
+            return
+        }
+        val stream = playingStreams[mediaId]
+        val useCustom = stream != null && !stream.isHls && !stream.isDash &&
+            stream.widevineLicense == null && stream.decryptionKey == null
+        val uri = if (useCustom) stream!!.streamUrl.toUri() else (item.localConfiguration?.uri ?: mediaId.toUri())
+        val cacheKey = if (useCustom) (stream!!.cacheKey ?: mediaId) else mediaId
+        val factory = (if (useCustom) stream!!.guardedSource else null) ?: createDataSourceFactory()
+        com.mochyy.mochymusic.playback.audio.KaraokeCacheManager.ensureTrack(
+            context = applicationContext,
+            mediaId = mediaId,
+            uri = uri,
+            cacheKey = cacheKey,
+            dataSourceFactory = factory,
+        )
+    }
+
     private var previousMediaItemIndex = C.INDEX_UNSET
 
     override fun onMediaItemTransition(
@@ -3825,6 +3856,7 @@ class MusicService :
         mediaItem?.mediaId?.let { announceStreamSource(it) }
         mediaItem?.mediaId?.let { announceMusicVideoAudio(it) }
         loadSponsorBlockFor(mediaItem)
+        triggerKaraokeCacheForCurrent()
 
         setupLoudnessEnhancer()
         updateEightDReverb(audioLab.eightD.value)
@@ -3913,6 +3945,7 @@ class MusicService :
             player.currentMediaItem?.let { item ->
                 if (sponsorBlockMediaId != item.mediaId) loadSponsorBlockFor(item)
             }
+            triggerKaraokeCacheForCurrent()
         }
 
         if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
@@ -5166,6 +5199,7 @@ class MusicService :
         spectrum: com.mochyy.mochymusic.playback.audio.AudioSpectrum,
         inspector: StreamInspector,
         mixerProcessor: com.mochyy.mochymusic.eq.mixer.MixerAudioProcessor,
+        karaokeProcessor: com.mochyy.mochymusic.playback.audio.KaraokeAudioProcessor,
     ) =
         object : DefaultRenderersFactory(this) {
             // the renderer tells the router and precision sink which file each song is, so float is only asked for above 16 bit
@@ -5195,7 +5229,10 @@ class MusicService :
                     inspector,
                 ).also { precision = it }
                 val passRouter = PassRouterSink(precisionSink, PassSink(audioPass), audioPass, inspector).also { router = it }
-                return CrossmixClockSink(passRouter, crossmixProcessor, audioFx, replayGain, trackLevel, spectrum)
+                return com.mochyy.mochymusic.playback.audio.KaraokeTimestampAudioSink(
+                    CrossmixClockSink(passRouter, crossmixProcessor, audioFx, replayGain, trackLevel, spectrum),
+                    karaokeProcessor,
+                )
             }
 
             // media3's own audio renderer, built the same way, that hands the router each song's file format before its decoder starts
@@ -5601,7 +5638,9 @@ class MusicService :
         playerSilenceProcessors.clear()
         playerReplayGain.clear()
         playerTrackLevels.clear()
+        com.mochyy.mochymusic.playback.audio.KaraokeCacheManager.cancelActive()
         playerCrossmixProcessors.clear()
+        playerKaraokeProcessors.clear()
         playerEqProcessors.clear()
         playerSpectra.clear()
         if (crossmixAnalysisInit) crossmixAnalysisRepository.release()
@@ -6253,6 +6292,7 @@ class MusicService :
         fadingPlayer?.clearMediaItems()
         fadingPlayer?.release()
         fadingPlayer?.let(playerCrossmixProcessors::remove)
+        fadingPlayer?.let(playerKaraokeProcessors::remove)
         fadingPlayer?.let(playerSilenceProcessors::remove)
         fadingPlayer?.let(playerReplayGain::remove)
         fadingPlayer?.let(playerTrackLevels::remove)
@@ -6657,6 +6697,7 @@ class MusicService :
             side.release()
         }
         playerCrossmixProcessors.remove(side)
+        playerKaraokeProcessors.remove(side)
         playerSilenceProcessors.remove(side)
         playerReplayGain.remove(side)
         playerTrackLevels.remove(side)
@@ -7065,6 +7106,7 @@ class MusicService :
                 outgoing.release()
             }
             playerCrossmixProcessors.remove(outgoing)
+            playerKaraokeProcessors.remove(outgoing)
             playerSilenceProcessors.remove(outgoing)
             playerReplayGain.remove(outgoing)
             playerTrackLevels.remove(outgoing)
@@ -7084,6 +7126,7 @@ class MusicService :
                 incoming.release()
             }
             playerCrossmixProcessors.remove(incoming)
+            playerKaraokeProcessors.remove(incoming)
             playerSilenceProcessors.remove(incoming)
             playerReplayGain.remove(incoming)
             playerTrackLevels.remove(incoming)
@@ -7192,6 +7235,7 @@ class MusicService :
                 player.release()
             }
             playerCrossmixProcessors.remove(player)
+            playerKaraokeProcessors.remove(player)
             playerSilenceProcessors.remove(player)
             playerReplayGain.remove(player)
             playerTrackLevels.remove(player)
