@@ -41,9 +41,10 @@ object KaraokeState {
 object KaraokeModelManager {
     private const val TAG = "KaraokeModel"
     private const val DIR_NAME = "karaoke"
-    private const val MODEL_FILE_NAME = "vocal_separator.onnx"
+    private const val MODEL_FILE_NAME = "spleeter_vocals.fp16.onnx"
+    private const val LEGACY_MODEL_FILE_NAME = "vocal_separator.onnx"
     const val MODEL_URL =
-        "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR_MDXNET_KARA_2.onnx"
+        "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/vocals.fp16.onnx"
 
     sealed interface Status {
         data object NotDownloaded : Status
@@ -81,6 +82,8 @@ object KaraokeModelManager {
     }
 
     fun refreshStatus(context: Context) {
+        // Remove legacy heavy UVR MDX-Net model if present so it doesn't waste ~67 MB
+        runCatching { File(File(context.filesDir, DIR_NAME), LEGACY_MODEL_FILE_NAME).delete() }
         if (_status.value is Status.Downloading) return
         val file = modelFile(context)
         _status.value = if (file.exists() && file.length() > 1_000_000L) {
@@ -96,11 +99,12 @@ object KaraokeModelManager {
         withContext(Dispatchers.IO) {
             val target = modelFile(context)
             target.parentFile?.mkdirs()
+            runCatching { File(target.parentFile, LEGACY_MODEL_FILE_NAME).delete() }
             val tmp = File(target.parentFile, "$MODEL_FILE_NAME.tmp")
             try {
                 val request = Request.Builder()
                     .url(MODEL_URL)
-                    .header("User-Agent", "MochyMusic-Karaoke/1.0")
+                    .header("User-Agent", "MochyMusic-Karaoke/2.0")
                     .build()
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
@@ -142,6 +146,7 @@ object KaraokeModelManager {
                     tmp.copyTo(target, overwrite = true)
                     tmp.delete()
                 }
+                KaraokeOnnxRuntime.unload()
                 _status.value = Status.Ready(target.length() / (1024f * 1024f))
             } catch (e: CancellationException) {
                 runCatching { tmp.delete() }
@@ -156,7 +161,10 @@ object KaraokeModelManager {
     }
 
     fun deleteModel(context: Context) {
+        KaraokeOnnxRuntime.unload()
+        KaraokeCacheManager.clearCache(context)
         runCatching { modelFile(context).delete() }
+        runCatching { File(modelFile(context).parentFile, LEGACY_MODEL_FILE_NAME).delete() }
         runCatching { File(modelFile(context).parentFile, "$MODEL_FILE_NAME.tmp").delete() }
         _status.value = Status.NotDownloaded
     }
