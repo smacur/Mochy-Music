@@ -29,7 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-// the playing song's whole lyrics as a list: the line being sung gets a mark, and tapping a line jumps the song there
+// the playing song's lyrics as a sliding window: the active line stays pinned at the top so Android Auto auto-scrolls without hitting template step limits
 @UnstableApi
 class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
     private var title: String? = null
@@ -39,6 +39,8 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
     // which lyric lines become rows, blank gaps left out
     private var rowLines: List<Int> = emptyList()
     private var singing = -1
+    // keeps the window in place during instrumental breaks instead of jumping back to the top
+    private var anchor = 0
 
     private val singingIcon: CarIcon by lazy {
         CarIcon.Builder(IconCompat.createWithResource(app.carContext, R.drawable.graphic_eq)).setTint(CarColor.PRIMARY).build()
@@ -63,7 +65,7 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
         }
     }
 
-    // moves the mark along while the screen is up; only the mark changes, which the car takes as a refresh
+    // moves the mark and sliding window along while the screen is up; fixed item count keeps it a refresh
     private suspend fun follow(service: MusicService) {
         val lines = lyrics?.takeIf { it.synced } ?: return
         repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -74,6 +76,7 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
                 val row = rowLines.indexOf(index)
                 if (row != singing) {
                     singing = row
+                    if (row >= 0) anchor = row
                     invalidate()
                 }
                 delay(if (player.isPlaying) PlayingTickMs else PausedTickMs)
@@ -90,8 +93,17 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
         if (!looked) return ListTemplate.Builder().setHeader(header).setLoading(true).build()
         val lines = lyrics
         val list = ItemList.Builder().setNoItemsMessage(app.string(R.string.car_lyrics_none))
-        if (lines != null) {
-            rowLines.forEachIndexed { row, index -> list.addItem(lineRow(lines, index, row == singing)) }
+        if (lines != null && rowLines.isNotEmpty()) {
+            if (lines.synced) {
+                val windowSize = minOf(rowLines.size, SyncedWindowSize)
+                val maxStart = (rowLines.size - windowSize).coerceAtLeast(0)
+                val start = (anchor - ContextLinesBefore).coerceIn(0, maxStart)
+                for (row in start until start + windowSize) {
+                    list.addItem(lineRow(lines, rowLines[row], row == singing))
+                }
+            } else {
+                rowLines.forEach { index -> list.addItem(lineRow(lines, index, false)) }
+            }
         }
         return ListTemplate.Builder().setHeader(header).setSingleList(list.build()).build()
     }
@@ -129,5 +141,9 @@ class CarLyricsScreen(private val app: CarApp) : Screen(app.carContext) {
     private companion object {
         const val PlayingTickMs = 250L
         const val PausedTickMs = 750L
+        // 6 rows fits within Android Auto's driving list limit and keeps the item count constant so every update is a free refresh
+        const val SyncedWindowSize = 6
+        // 0 keeps the active line pinned at the very top of the list
+        const val ContextLinesBefore = 0
     }
 }
