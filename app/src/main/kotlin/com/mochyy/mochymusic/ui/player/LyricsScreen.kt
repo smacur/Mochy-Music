@@ -30,14 +30,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.foundation.border
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material3.Icon
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import com.mochyy.mochymusic.constants.KaraokeEnabledKey
 import com.mochyy.mochymusic.constants.KaraokeVocalLevelKey
 import com.mochyy.mochymusic.playback.audio.KaraokeCacheManager
@@ -849,123 +851,135 @@ fun LyricsScreen(
                 }
             }
 
-            // Bottom-left karaoke controls: avoids overlapping the bottom-right ^ and Heart buttons above the seekbar
-            val karaokeEndReserve = LyricsHeaderArtX + 58.dp * (1f - immersion.value)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Start,
+            // Bottom-right karaoke controls: aligned with Heart & ^ buttons, frosted pill track matching the seekbar
+            val karaokeEndPadding = LyricsHeaderArtX + 46.dp * (1f - immersion.value)
+            val activeId = mediaMetadata?.id
+            val cacheForSong = karaokeCacheState
+            val statusText: String? = when {
+                karaokeModelStatus !is KaraokeModelManager.Status.Ready ->
+                    "Pobierz model AI w ustawieniach"
+                cacheForSong is KaraokeCacheState.Ready && cacheForSong.mediaId == activeId ->
+                    null
+                cacheForSong is KaraokeCacheState.Preparing && cacheForSong.mediaId == activeId ->
+                    "Przygotowywanie AI ${(cacheForSong.progress * 100f).roundToInt()}%"
+                cacheForSong is KaraokeCacheState.Error && cacheForSong.mediaId == activeId ->
+                    "Tryb DSP (błąd dekodowania AI)"
+                else ->
+                    "Przygotowywanie AI…"
+            }
+            val preparingProgress = (cacheForSong as? KaraokeCacheState.Preparing)
+                ?.takeIf { it.mediaId == activeId }
+                ?.progress
+
+            Column(
+                horizontalAlignment = Alignment.End,
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
+                    .align(Alignment.BottomEnd)
                     .fillMaxWidth()
-                    .padding(start = LyricsHeaderArtX, end = karaokeEndReserve, bottom = 10.dp),
+                    .padding(start = LyricsHeaderArtX, end = karaokeEndPadding, bottom = 6.dp),
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (karaokeEnabled) Color.White.copy(alpha = 0.28f)
-                            else Color.Black.copy(alpha = 0.36f)
-                        )
-                        .border(
-                            width = 1.dp,
-                            color = if (karaokeEnabled) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.16f),
-                            shape = CircleShape,
-                        )
-                        .clickable {
-                            val next = !karaokeEnabled
-                            onKaraokeEnabledChange(next)
-                            KaraokeState.update(next, karaokeVocalLevel)
-                            showKaraokeSlider = next
-                        },
+                AnimatedVisibility(
+                    visible = karaokeEnabled && showKaraokeSlider && statusText != null,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(160)),
                 ) {
-                    Icon(
-                        imageVector = KaraokeMicIcon,
-                        contentDescription = "Tryb Karaoke",
-                        tint = if (karaokeEnabled) Color.White else Color.White.copy(alpha = 0.82f),
-                        modifier = Modifier.size(24.dp),
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        modifier = Modifier
+                            .padding(end = 44.dp, bottom = 5.dp),
+                    ) {
+                        Text(
+                            text = statusText.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (preparingProgress != null) {
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(120.dp)
+                                    .height(2.5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.22f)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(preparingProgress.coerceIn(0f, 1f))
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(Color.White),
+                                )
+                            }
+                        }
+                    }
                 }
 
-                AnimatedVisibility(
-                    visible = karaokeEnabled && showKaraokeSlider,
-                    enter = fadeIn(tween(200)) + expandHorizontally(tween(220), expandFrom = Alignment.Start),
-                    exit = fadeOut(tween(180)) + shrinkHorizontally(tween(200), shrinkTowards = Alignment.Start),
-                    modifier = Modifier.weight(1f, fill = false),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    val activeId = mediaMetadata?.id
-                    val cacheForSong = karaokeCacheState
-                    val statusText: String? = when {
-                        karaokeModelStatus !is KaraokeModelManager.Status.Ready ->
-                            "Pobierz model AI w ustawieniach"
-                        cacheForSong is KaraokeCacheState.Ready && cacheForSong.mediaId == activeId ->
-                            null
-                        cacheForSong is KaraokeCacheState.Preparing && cacheForSong.mediaId == activeId ->
-                            "Przygotowywanie AI: ${(cacheForSong.progress * 100f).roundToInt()}%"
-                        cacheForSong is KaraokeCacheState.Error && cacheForSong.mediaId == activeId ->
-                            "Tryb DSP (błąd dekodowania AI)"
-                        else ->
-                            "Przygotowywanie AI…"
-                    }
-                    val preparingProgress = (cacheForSong as? KaraokeCacheState.Preparing)
-                        ?.takeIf { it.mediaId == activeId }
-                        ?.progress
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color.Black.copy(alpha = 0.42f))
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    AnimatedVisibility(
+                        visible = karaokeEnabled && showKaraokeSlider,
+                        enter = fadeIn(tween(180)) + expandHorizontally(tween(220), expandFrom = Alignment.End),
+                        exit = fadeOut(tween(160)) + shrinkHorizontally(tween(200), shrinkTowards = Alignment.End),
+                        modifier = Modifier.weight(1f, fill = false),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Wokal ${(karaokeVocalLevel * 100f).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White,
-                                modifier = Modifier.width(68.dp),
-                            )
-                            Slider(
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 8.dp)
+                                .height(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .padding(horizontal = 12.dp),
+                        ) {
+                            KaraokeVocalBar(
                                 value = karaokeVocalLevel,
                                 onValueChange = { value ->
                                     onKaraokeVocalLevelChange(value)
                                     KaraokeState.update(karaokeEnabled, value)
                                 },
-                                valueRange = 0f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color.White,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(28.dp),
+                                modifier = Modifier.weight(1f),
                             )
-                        }
-                        if (statusText != null) {
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = statusText,
+                                text = "${(karaokeVocalLevel * 100f).roundToInt()}%",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.78f),
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.90f),
+                                textAlign = TextAlign.End,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.width(32.dp),
                             )
                         }
-                        if (preparingProgress != null) {
-                            Spacer(modifier = Modifier.height(5.dp))
-                            LinearProgressIndicator(
-                                progress = { preparingProgress },
-                                color = Color.White,
-                                trackColor = Color.White.copy(alpha = 0.2f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp)),
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (karaokeEnabled) Color.White.copy(alpha = 0.28f)
+                                else Color.White.copy(alpha = 0.14f)
                             )
-                        }
+                            .clickable {
+                                val next = !karaokeEnabled
+                                onKaraokeEnabledChange(next)
+                                KaraokeState.update(next, karaokeVocalLevel)
+                                showKaraokeSlider = next
+                            },
+                    ) {
+                        Icon(
+                            imageVector = KaraokeMicIcon,
+                            contentDescription = "Tryb Karaoke",
+                            tint = if (karaokeEnabled) Color.White else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
             }
@@ -1161,6 +1175,68 @@ internal fun LyricsLoadingDots(
                     }
                     .clip(CircleShape)
                     .background(Color.White)
+            )
+        }
+    }
+}
+
+// Minimal pill-shaped vocal level bar matching the playback seekbar aesthetic (no M3 thumb or stop dot)
+@Composable
+private fun KaraokeVocalBar(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var widthPx by remember { mutableStateOf(1f) }
+    var dragging by remember { mutableStateOf(false) }
+    val latestOnChange by rememberUpdatedState(onValueChange)
+    val trackHeight by animateDpAsState(
+        targetValue = if (dragging) 9.dp else 6.dp,
+        animationSpec = tween(durationMillis = 140),
+        label = "karaokeTrackHeight",
+    )
+    val clamped = value.coerceIn(0f, 1f)
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = modifier
+            .fillMaxHeight()
+            .onSizeChanged { size ->
+                if (size.width > 0) widthPx = size.width.toFloat()
+            }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    latestOnChange((offset.x / widthPx).coerceIn(0f, 1f))
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragging = true
+                        latestOnChange((offset.x / widthPx).coerceIn(0f, 1f))
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        latestOnChange((change.position.x / widthPx).coerceIn(0f, 1f))
+                    },
+                )
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(trackHeight)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.24f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(clamped)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(Color.White),
             )
         }
     }
