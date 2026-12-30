@@ -3,18 +3,22 @@ package com.mochyy.mochymusic.playback.audio
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
+import android.os.Process
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.audio.AudioSink
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,25 +31,31 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.min
+import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 private const val KARAOKE_TAG = "KaraokeAudio"
 private const val CACHE_DIR_NAME = "karaoke_cache"
-private const val CACHE_MAGIC = 0x4B415232 // "KAR2"
+private const val CACHE_MAGIC = 0x4B415233 // "KAR3" (Spleeter vocals-only 16-bit stereo PCM)
 private const val CACHE_HEADER_BYTES = 24L
-private const val BYTES_PER_CACHED_FRAME = 8 // 4x Short: mixL, mixR, instL, instR
+private const val BYTES_PER_CACHED_FRAME = 4 // 2x Short: vocL, vocR
 private const val MAX_CACHE_BYTES = 250L * 1024L * 1024L
 private const val MAX_SOURCE_BYTES = 120L * 1024L * 1024L
+private const val EXPECTED_CHUNK_CAP = 1024L * 1024L // Matches MusicService.CHUNK_LENGTH
 
 sealed interface KaraokeCacheState {
     data object Idle : KaraokeCacheState
@@ -74,10 +84,10 @@ object KaraokeCacheManager {
     private var activeFuture: Future<*>? = null
 
     private val worker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "karaoke-cache-worker").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY
-        }
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "karaoke-cache-worker").apply { isDaemon = true }
     }
 
     internal fun getSession(mediaId: String): KaraokeCacheSession? {
@@ -136,7 +146,7 @@ object KaraokeCacheManager {
                     )
                 }.onFailure { e ->
                     if (myGen == jobGen.get()) {
-                        Timber.tag(KARAOKE_TAG).e(e, "Background karaoke pre-computation failed for $mediaId")
+                        Timber.tag(KARAOKE_TAG).e(e, "Spleeter background separation failed for $mediaId")
                         _state.value = KaraokeCacheState.Error(mediaId, e.message ?: e.javaClass.simpleName)
                     }
                 }
@@ -213,244 +223,98 @@ object KaraokeCacheManager {
         cacheFile: File,
         isCancelled: () -> Boolean,
     ) {
-        val engine = KaraokeOnnxRuntime.ensureLoadedBlocking(context)
-            ?: throw IllegalStateException("ONNX engine unavailable")
+        val tStartAll = System.nanoTime()
+        val sessionHolder = KaraokeOnnxRuntime.ensureLoadedBlocking(context)
+            ?: throw IllegalStateException("ONNX Spleeter engine unavailable")
         if (isCancelled()) return
 
         evictOldCacheFiles(context, cacheFile)
 
         var tempSourceFile: File? = null
-        val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
+        var decoder: SoftwareFirstPcmDecoder? = null
         var writerRaf: RandomAccessFile? = null
 
         try {
-            val scheme = uri.scheme
-            if (scheme == "content" || scheme == "file") {
-                extractor.setDataSource(context, uri, null)
+            val sourceUri: Uri = if (uri.scheme == "content" || uri.scheme == "file") {
+                uri
             } else {
                 val srcFile = File(cacheDir(context), "${cacheFile.nameWithoutExtension}.src.tmp")
                 tempSourceFile = srcFile
-                copyStreamToFile(dataSourceFactory, uri, cacheKey, srcFile, isCancelled)
+                val bytes = copyStreamToFile(dataSourceFactory, uri, cacheKey, srcFile, isCancelled)
                 if (isCancelled()) return
-                extractor.setDataSource(srcFile.absolutePath)
+                Timber.tag(KARAOKE_TAG).i(
+                    "Karaoke source fetched for $mediaId: ${bytes / 1024} KB in ${(System.nanoTime() - tStartAll) / 1_000_000L}ms"
+                )
+                Uri.fromFile(srcFile)
             }
 
-            var audioTrackIndex = -1
-            var trackFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    trackFormat = fmt
-                    break
-                }
-            }
-            if (audioTrackIndex < 0 || trackFormat == null) {
-                throw IllegalStateException("No audio track found")
-            }
+            val dec = SoftwareFirstPcmDecoder(context, sourceUri)
+            decoder = dec
+            val firstPiece = dec.read(isCancelled) ?: throw IllegalStateException("No audio decoded")
+            if (isCancelled()) return
 
-            extractor.selectTrack(audioTrackIndex)
-            val mime = trackFormat.getString(MediaFormat.KEY_MIME)
-                ?: throw IllegalStateException("Missing audio MIME")
-            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
-                trackFormat.getLong(MediaFormat.KEY_DURATION)
-            } else 0L
-            var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else 48000
-            var channelCount = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else 2
-            var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
+            val sampleRate = dec.sampleRate.coerceAtLeast(8000)
+            val estTotalFrames = dec.totalFrames.coerceAtLeast(1L)
 
             if (cacheFile.exists()) cacheFile.delete()
-            writerRaf = RandomAccessFile(cacheFile, "rw")
-            writeHeader(writerRaf, sampleRate, 0L, complete = false)
+            val raf = RandomAccessFile(cacheFile, "rw")
+            writerRaf = raf
+            writeHeader(raf, sampleRate, 0L, complete = false)
 
-            val session = KaraokeCacheSession(
+            val cacheSession = KaraokeCacheSession(
                 mediaId = mediaId,
                 file = cacheFile,
                 sampleRate = sampleRate,
                 readyFrames = 0L,
                 complete = false,
             )
-            sessions[mediaId] = session
+            sessions[mediaId] = cacheSession
 
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(trackFormat, null, null, 0)
-                start()
-            }
+            val spleeter = SpleeterVocalsSeparator(sessionHolder.env, sessionHolder.session)
+            val backResampler = SincResampler(2, SpleeterVocalsSeparator.RATE, sampleRate)
+            val reader = AsyncPieceReader(
+                dec = dec,
+                first = firstPiece,
+                toModel = SincResampler(2, sampleRate, SpleeterVocalsSeparator.RATE),
+                isCancelled = isCancelled,
+            )
 
-            val chunkSize = engine.chunkSize
-            val margin = BG_MARGIN_SAMPLES
-            val fade = BG_FADE_SAMPLES
-            val step = chunkSize - 2 * margin
-            val keep = 2 * margin
-            val inL = FloatArray(chunkSize)
-            val inR = FloatArray(chunkSize)
-            var inCount = 0
-            var chunkIdx = 0
             var writtenFrames = 0L
-            val tail = KaraokeOverlapTail(fade)
-            val writeBuf = ByteBuffer.allocate(chunkSize * BYTES_PER_CACHED_FRAME)
-                .order(ByteOrder.LITTLE_ENDIAN)
+            var writeBuf = ByteBuffer.allocate(128 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
-            fun flushAiChunk(validLen: Int, isEos: Boolean) {
-                val ready = engine.processChunk(
-                    chunkL = inL,
-                    chunkR = inR,
-                    validLen = validLen,
-                    chunkIdx = chunkIdx++,
-                    isEos = isEos,
-                    margin = margin,
-                    fade = fade,
-                    tail = tail,
-                    isCancelled = isCancelled,
-                ) ?: return
-                if (isCancelled() || ready.length <= 0) return
-
+            fun writeStereoVocals(samples: FloatArray) {
+                val frames = samples.size / 2
+                if (frames <= 0) return
+                val needBytes = frames * BYTES_PER_CACHED_FRAME
+                if (writeBuf.capacity() < needBytes) {
+                    writeBuf = ByteBuffer.allocate(needBytes).order(ByteOrder.LITTLE_ENDIAN)
+                }
                 writeBuf.clear()
-                val mL = ready.mixL
-                val mR = ready.mixR
-                val iL = ready.instL
-                val iR = ready.instR
-                for (k in 0 until ready.length) {
-                    writeBuf.putShort(mL[k])
-                    writeBuf.putShort(mR[k])
-                    writeBuf.putShort(iL[k])
-                    writeBuf.putShort(iR[k])
+                for (i in 0 until frames * 2) {
+                    val s = (samples[i] * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                    writeBuf.putShort(s)
                 }
                 writeBuf.flip()
-                writerRaf.seek(CACHE_HEADER_BYTES + writtenFrames * BYTES_PER_CACHED_FRAME)
-                writerRaf.channel.write(writeBuf)
-                writtenFrames += ready.length
-                session.sampleRate = sampleRate
-                session.readyFrames = writtenFrames
-
-                val estTotal = if (durationUs > 0L) (durationUs * sampleRate) / 1_000_000L else 0L
-                val progress = if (estTotal > 0L) {
-                    (writtenFrames.toFloat() / estTotal.toFloat()).coerceIn(0.02f, 0.99f)
-                } else 0.5f
+                raf.seek(CACHE_HEADER_BYTES + writtenFrames * BYTES_PER_CACHED_FRAME)
+                raf.channel.write(writeBuf)
+                writtenFrames += frames
+                cacheSession.readyFrames = writtenFrames
+                val denom = maxOf(estTotalFrames, writtenFrames)
+                val progress = (writtenFrames.toFloat() / denom.toFloat()).coerceIn(0.02f, 0.99f)
                 _state.value = KaraokeCacheState.Preparing(mediaId, progress)
             }
 
-            fun pushStereoSample(l: Float, r: Float) {
-                inL[inCount] = l
-                inR[inCount] = r
-                inCount++
-                if (inCount == chunkSize) {
-                    flushAiChunk(validLen = chunkSize, isEos = false)
-                    System.arraycopy(inL, step, inL, 0, keep)
-                    System.arraycopy(inR, step, inR, 0, keep)
-                    inCount = keep
-                }
-            }
-
-            val bufferInfo = MediaCodec.BufferInfo()
-            var inputDone = false
-            var outputDone = false
-
-            while (!outputDone && !isCancelled()) {
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(10_000L)
-                    if (inIdx >= 0) {
-                        val dst = codec.getInputBuffer(inIdx)
-                        if (dst != null) {
-                            val readSize = extractor.readSampleData(dst, 0)
-                            if (readSize < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                val pts = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIdx, 0, readSize, pts, 0)
-                                extractor.advance()
-                            }
-                        }
+            try {
+                while (!isCancelled()) {
+                    val in44 = reader.next() ?: break
+                    val vocals44 = spleeter.feed(in44, isCancelled)
+                    if (isCancelled()) break
+                    if (vocals44.isNotEmpty()) {
+                        writeStereoVocals(backResampler.push(vocals44))
                     }
                 }
-
-                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
-                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                            session.sampleRate = sampleRate
-                        }
-                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-                        }
-                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
-                            val ch = channelCount.coerceAtLeast(1)
-                            when (pcmEncoding) {
-                                android.media.AudioFormat.ENCODING_PCM_FLOAT -> {
-                                    val frames = bufferInfo.size / (4 * ch)
-                                    for (f in 0 until frames) {
-                                        if (isCancelled()) break
-                                        val l = outBuf.float
-                                        val r = if (ch >= 2) outBuf.float else l
-                                        for (c in 2 until ch) outBuf.float
-                                        pushStereoSample(l, r)
-                                    }
-                                }
-                                android.media.AudioFormat.ENCODING_PCM_32BIT -> {
-                                    val frames = bufferInfo.size / (4 * ch)
-                                    val inv = 1f / 2147483648f
-                                    for (f in 0 until frames) {
-                                        if (isCancelled()) break
-                                        val l = outBuf.int * inv
-                                        val r = if (ch >= 2) outBuf.int * inv else l
-                                        for (c in 2 until ch) outBuf.int
-                                        pushStereoSample(l, r)
-                                    }
-                                }
-                                android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
-                                    val frames = bufferInfo.size / (3 * ch)
-                                    val inv = 1f / 8388608f
-                                    fun read24(): Float {
-                                        val b0 = outBuf.get().toInt() and 0xFF
-                                        val b1 = outBuf.get().toInt() and 0xFF
-                                        val b2 = outBuf.get().toInt()
-                                        return ((b2 shl 16) or (b1 shl 8) or b0) * inv
-                                    }
-                                    for (f in 0 until frames) {
-                                        if (isCancelled()) break
-                                        val l = read24()
-                                        val r = if (ch >= 2) read24() else l
-                                        for (c in 2 until ch) read24()
-                                        pushStereoSample(l, r)
-                                    }
-                                }
-                                else -> {
-                                    val frames = bufferInfo.size / (2 * ch)
-                                    val inv = 1f / 32768f
-                                    for (f in 0 until frames) {
-                                        if (isCancelled()) break
-                                        val l = outBuf.short * inv
-                                        val r = if (ch >= 2) outBuf.short * inv else l
-                                        for (c in 2 until ch) outBuf.short
-                                        pushStereoSample(l, r)
-                                    }
-                                }
-                            }
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputDone = true
-                        }
-                    }
-                }
+            } finally {
+                reader.stop()
             }
 
             if (isCancelled()) {
@@ -459,30 +323,34 @@ object KaraokeCacheManager {
                 return
             }
 
-            val minNeeded = if (chunkIdx > 0) margin - fade else 0
-            if (inCount > minNeeded) {
-                inL.fill(0f, inCount, chunkSize)
-                inR.fill(0f, inCount, chunkSize)
-                flushAiChunk(validLen = inCount, isEos = true)
+            val tail44 = spleeter.finish(isCancelled)
+            if (isCancelled()) {
+                sessions.remove(mediaId)
+                runCatching { cacheFile.delete() }
+                return
             }
+            if (tail44.isNotEmpty()) writeStereoVocals(backResampler.push(tail44))
+            val resampTail = backResampler.finish()
+            if (resampTail.isNotEmpty()) writeStereoVocals(resampTail)
 
-            writeHeader(writerRaf, sampleRate, writtenFrames, complete = true)
-            session.sampleRate = sampleRate
-            session.readyFrames = writtenFrames
-            session.complete = true
+            writeHeader(raf, sampleRate, writtenFrames, complete = true)
+            cacheSession.readyFrames = writtenFrames
+            cacheSession.complete = true
             _state.value = KaraokeCacheState.Ready(mediaId)
+            val totalSec = writtenFrames.toDouble() / sampleRate
+            val elapsedSec = (System.nanoTime() - tStartAll) / 1e9
             Timber.tag(KARAOKE_TAG).i(
-                "Karaoke AI cache ready for $mediaId: $writtenFrames frames @ ${sampleRate}Hz (${cacheFile.length() / 1024} KB)"
+                "Spleeter AI cache ready for $mediaId: ${"%.1f".format(totalSec)}s audio in ${"%.1f".format(elapsedSec)}s " +
+                    "(${"%.1f".format(totalSec / elapsedSec.coerceAtLeast(0.01))}x realtime, ${cacheFile.length() / 1024} KB)"
             )
         } finally {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            runCatching { extractor.release() }
+            runCatching { decoder?.close() }
             runCatching { writerRaf?.close() }
             runCatching { tempSourceFile?.delete() }
         }
     }
 
+    // Loops across ChunkedStreamDataSource's 1 MiB chunk cap so the ENTIRE song is fetched (fixes 42s cutoff).
     @UnstableApi
     private fun copyStreamToFile(
         factory: DataSource.Factory,
@@ -490,30 +358,68 @@ object KaraokeCacheManager {
         cacheKey: String,
         target: File,
         isCancelled: () -> Boolean,
-    ) {
-        val ds = factory.createDataSource()
-        val spec = DataSpec.Builder()
-            .setUri(uri)
-            .setKey(cacheKey)
-            .build()
+    ): Long {
         val buf = ByteArray(64 * 1024)
         var total = 0L
-        try {
-            ds.open(spec)
-            target.outputStream().use { out ->
-                while (!isCancelled()) {
-                    val n = ds.read(buf, 0, buf.size)
-                    if (n == C.RESULT_END_OF_INPUT) break
-                    if (n > 0) {
-                        out.write(buf, 0, n)
-                        total += n
-                        if (total > MAX_SOURCE_BYTES) break
+        var chunks = 0
+        target.outputStream().use { out ->
+            while (!isCancelled() && total < MAX_SOURCE_BYTES && chunks < 256) {
+                chunks++
+                val ds = factory.createDataSource()
+                val spec = DataSpec.Builder()
+                    .setUri(uri)
+                    .setKey(cacheKey)
+                    .setPosition(total)
+                    .build()
+                var chunkRead = 0L
+                val done = try {
+                    val openedLen = ds.open(spec)
+                    if (openedLen == 0L) {
+                        true
+                    } else {
+                        while (!isCancelled()) {
+                            val n = ds.read(buf, 0, buf.size)
+                            if (n == C.RESULT_END_OF_INPUT) break
+                            if (n > 0) {
+                                out.write(buf, 0, n)
+                                total += n
+                                chunkRead += n
+                                if (total >= MAX_SOURCE_BYTES) break
+                            }
+                        }
+                        when {
+                            chunkRead == 0L -> true
+                            openedLen > 0L && chunkRead >= openedLen && openedLen != EXPECTED_CHUNK_CAP -> true
+                            openedLen == C.LENGTH_UNSET.toLong() && chunkRead < EXPECTED_CHUNK_CAP -> true
+                            else -> false
+                        }
                     }
+                } catch (e: Throwable) {
+                    if (total > 0L && isEofPositionError(e)) {
+                        true
+                    } else {
+                        throw e
+                    }
+                } finally {
+                    runCatching { ds.close() }
                 }
+                if (done) break
             }
-        } finally {
-            runCatching { ds.close() }
         }
+        if (total <= 0L) {
+            throw IllegalStateException("Empty audio stream")
+        }
+        return total
+    }
+
+    private fun isEofPositionError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is HttpDataSource.InvalidResponseCodeException && cur.responseCode == 416) return true
+            if (cur is DataSourceException && cur.reason == DataSourceException.POSITION_OUT_OF_RANGE) return true
+            cur = cur.cause
+        }
+        return false
     }
 
     private fun writeHeader(raf: RandomAccessFile, sampleRate: Int, totalFrames: Long, complete: Boolean) {
@@ -528,9 +434,6 @@ object KaraokeCacheManager {
         raf.seek(0L)
         raf.write(hdr)
     }
-
-    private const val BG_MARGIN_SAMPLES = 2048
-    private const val BG_FADE_SAMPLES = 1024
 }
 
 // Delegates ExoPlayer's AudioSink so KaraokeAudioProcessor always knows the exact media timestamp
@@ -565,14 +468,23 @@ class KaraokeTimestampAudioSink(
     }
 }
 
+internal class SpleeterSessionHolder(
+    val env: OrtEnvironment,
+    val session: OrtSession,
+) {
+    fun close() {
+        runCatching { session.close() }
+    }
+}
+
 internal object KaraokeOnnxRuntime {
     private val loadLock = Any()
     private val loading = AtomicBoolean(false)
     @Volatile private var loadFailed = false
-    @Volatile var shared: SharedMdxEngine? = null
+    @Volatile var shared: SpleeterSessionHolder? = null
         private set
 
-    fun ensureLoadedBlocking(context: Context): SharedMdxEngine? {
+    fun ensureLoadedBlocking(context: Context): SpleeterSessionHolder? {
         shared?.let { return it }
         if (loadFailed || !KaraokeModelManager.isModelReady(context)) return null
         synchronized(loadLock) {
@@ -583,35 +495,28 @@ internal object KaraokeOnnxRuntime {
                 val file = KaraokeModelManager.modelFile(context.applicationContext)
                 if (!file.exists() || file.length() < 1_000_000L) return null
                 val env = OrtEnvironment.getEnvironment()
-                val cores = Runtime.getRuntime().availableProcessors()
-                // 4 threads on 8-core SoC uses the performance cluster for faster offline pre-computation
-                val threads = when {
-                    cores >= 8 -> 4
-                    cores >= 6 -> 3
-                    else -> 2
-                }
+                val threads = minOf(4, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)
                 val opts = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(threads)
                     setInterOpNumThreads(1)
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                    setMemoryPatternOptimization(true)
-                    setCPUArenaAllocator(true)
+                    setCPUArenaAllocator(false)
+                    setMemoryPatternOptimization(false)
                     runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
                     runCatching { addConfigEntry("session.inter_op.allow_spinning", "0") }
                     runCatching { addConfigEntry("session.set_denormal_as_zero", "1") }
                 }
                 val session = env.createSession(file.absolutePath, opts)
-                val engine = SharedMdxEngine(env, session)
-                shared = engine
+                val holder = SpleeterSessionHolder(env, session)
+                shared = holder
                 Timber.tag(KARAOKE_TAG).i(
-                    "Karaoke ONNX ready (MLAS CPU, $threads threads): input=${engine.inputName}, " +
-                        "dimF=${engine.dimF}, dimT=${engine.dimT}, nFft=${engine.nFft}, hop=${engine.hop}"
+                    "Spleeter FP16 ONNX ready ($threads threads): input=${session.inputNames.firstOrNull()}"
                 )
-                engine
+                holder
             } catch (e: Throwable) {
                 loadFailed = true
-                Timber.tag(KARAOKE_TAG).e(e, "Failed to initialize Karaoke ONNX session")
+                Timber.tag(KARAOKE_TAG).e(e, "Failed to initialize Spleeter ONNX session")
                 null
             } finally {
                 loading.set(false)
@@ -628,10 +533,11 @@ internal object KaraokeOnnxRuntime {
     }
 }
 
-// Zero-stutter AudioProcessor:
-// - Reads pre-computed AI instrumental from disk cache whenever available at current playback time.
-// - Smoothly crossfades to low-CPU STFT Spectral Center Attenuation DSP whenever AI is still preparing.
-// - Never blocks or backpressures ExoPlayer (0% stuttering, instant seeking, instant vocal slider).
+// Zero-stutter Karaoke AudioProcessor with Prism-style sample-accurate cross-correlation vocal subtraction:
+// - Subtracts separated Spleeter vocals directly from live music: out = music - (1 - vocalLevel) * vocals[pos + lag]
+// - Background thread aligns vocals to live audio within ±150ms via FFT cross-correlation (eliminates Opus/AAC codec delay)
+// - Smooth 30ms crossfade to low-CPU STFT Spectral Center DSP while aligning or while a track chunk is still computing
+// - Never blocks or backpressures ExoPlayer (0% stuttering, instant seeking, full bass/music loudness)
 @UnstableApi
 class KaraokeAudioProcessor(
     private val context: Context,
@@ -646,10 +552,24 @@ class KaraokeAudioProcessor(
     @Volatile private var activeMediaId: String? = null
     @Volatile private var lastReportedMediaTimeUs: Long = 0L
     @Volatile private var needsAnchor: Boolean = true
+    @Volatile private var sampleRateNow: Int = 48_000
 
     private var streamSamplePos: Long = 0L
     private var smoothedVocalGain: Float = 0.15f
     private var aiMixBlend: Float = 0f
+
+    // Cross-correlation alignment state (allocated lazily only when Karaoke is enabled)
+    private val ringLock = Any()
+    private var ring = FloatArray(0)
+    private var ringEnd = 0L
+    private var ringSong: String? = null
+    private var ringFilled = 0
+    @Volatile private var alignedLag: Long = 0L
+    @Volatile private var alignedFor: String? = null
+    @Volatile private var recheckAlign: Boolean = false
+    @Volatile private var alignerParked: Boolean = false
+    private val alignThreadLock = Any()
+    private var alignThread: Thread? = null
 
     // Read-only cache page reader (owned exclusively by ExoPlayer playback thread)
     private var readerSession: KaraokeCacheSession? = null
@@ -659,13 +579,19 @@ class KaraokeAudioProcessor(
     private val pageBytes = ByteArray(READ_PAGE_FRAMES * BYTES_PER_CACHED_FRAME)
     private val pageShorts = ByteBuffer.wrap(pageBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
-    // High-quality STFT Spectral Center Attenuation fallback (~1% CPU, bass & stereo sides 100% preserved)
+    // Instant, 0ms-wait Spectral Center Attenuation DSP fallback (~1% CPU)
     private val spectralDsp = SpectralCenterDsp()
 
     fun setMediaId(mediaId: String?) {
         if (activeMediaId != mediaId) {
             activeMediaId = mediaId
             needsAnchor = true
+            recheckAlign = true
+            if (alignedFor != mediaId) {
+                alignedFor = null
+                alignedLag = 0L
+            }
+            synchronized(ringLock) { ringFilled = 0 }
         }
     }
 
@@ -675,18 +601,21 @@ class KaraokeAudioProcessor(
 
     internal fun onSinkFlush() {
         needsAnchor = true
+        recheckAlign = true
+        synchronized(ringLock) { ringFilled = 0 }
     }
 
     fun canBypass(): Boolean {
         if (!KaraokeState.enabled || outputFormat == AudioFormat.NOT_SET) {
             needsAnchor = true
             aiMixBlend = 0f
+            releaseRing()
             return true
         }
         return false
     }
 
-    // Kept for AudioFxChainProcessor API compatibility; playback never blocks or stalls anymore
+    // Kept for AudioFxChainProcessor API compatibility; playback never blocks or stalls
     fun isBackpressured(): Boolean = false
 
     fun drainReadyOutput(): ByteBuffer = AudioProcessor.EMPTY_BUFFER
@@ -701,9 +630,18 @@ class KaraokeAudioProcessor(
         }
         inputFormat = inputAudioFormat
         outputFormat = inputAudioFormat
+        sampleRateNow = inputAudioFormat.sampleRate
         spectralDsp.configure(inputAudioFormat.sampleRate.toFloat())
         closeReader()
+        synchronized(ringLock) {
+            if (ring.isNotEmpty() && ring.size != sampleRateNow * RING_SECONDS) {
+                ring = FloatArray(0)
+                ringSong = null
+            }
+            ringFilled = 0
+        }
         needsAnchor = true
+        recheckAlign = true
         aiMixBlend = 0f
         return outputFormat
     }
@@ -727,19 +665,37 @@ class KaraokeAudioProcessor(
 
         val sr = inputFormat.sampleRate.toLong()
         val reportedFrame = (lastReportedMediaTimeUs * sr) / 1_000_000L
-        if (needsAnchor || abs(reportedFrame - streamSamplePos) > sr) {
+        if (needsAnchor || abs(reportedFrame - streamSamplePos) > sr / 2) {
             streamSamplePos = reportedFrame.coerceAtLeast(0L)
             needsAnchor = false
+            recheckAlign = true
+            synchronized(ringLock) { ringFilled = 0 }
         }
 
-        val session = activeMediaId?.let { KaraokeCacheManager.getSession(it) }
+        val id = activeMediaId
+        val session = id?.let { KaraokeCacheManager.getSession(it) }
+        if (session != null) {
+            ensureAlignerRunning()
+            ensureRing(inputFormat.sampleRate)
+            if (alignerParked) alignThread?.let { LockSupport.unpark(it) }
+        }
+
         val targetGain = KaraokeState.vocalLevel.coerceIn(0f, 1f)
         val inv16 = 1f / 32768f
-        val invMix16 = 1f / 32767f
+        val invVoc16 = 1f / 32767f
+        val glide = 1f - exp(-1f / (0.03f * sr.toFloat()))
+        val locked = id != null && alignedFor == id
+        val lag = if (locked) alignedLag else 0L
 
         var g = smoothedVocalGain
         var blend = aiMixBlend
         var pos = streamSamplePos
+
+        val recordMono = session != null && id != null
+        val monoStartPos = pos
+        if (recordMono && monoScratch.size < frames) {
+            monoScratch = FloatArray(frames)
+        }
 
         for (i in 0 until frames) {
             val inL: Float
@@ -751,29 +707,31 @@ class KaraokeAudioProcessor(
                 inL = inputBuffer.short * inv16
                 inR = inputBuffer.short * inv16
             }
+            if (recordMono) {
+                monoScratch[i] = 0.5f * (inL + inR)
+            }
 
-            g += (targetGain - g) * 0.002f
+            g += (targetGain - g) * glide
 
             var hasAi = false
-            var aiL = 0f
-            var aiR = 0f
+            var aiL = inL
+            var aiR = inR
             var fadeDownEarly = false
 
-            if (session != null && session.sampleRate > 0) {
+            if (locked && session != null && session.sampleRate > 0) {
                 val cacheSr = session.sampleRate.toLong()
-                val cacheFrame = if (cacheSr == sr) pos else (pos * cacheSr) / sr
+                val shiftedPos = pos + lag
+                val cacheFrame = if (cacheSr == sr) shiftedPos else (shiftedPos * cacheSr) / sr
                 val ready = session.readyFrames
                 if (cacheFrame in 0L until ready) {
                     val idx = loadFrameIndex(session, cacheFrame)
                     if (idx >= 0) {
-                        val base = idx * 4
-                        val mL = pageShorts.get(base) * invMix16
-                        val mR = pageShorts.get(base + 1) * invMix16
-                        val iL = pageShorts.get(base + 2) * invMix16
-                        val iR = pageShorts.get(base + 3) * invMix16
-                        val invG = 1f - g
-                        aiL = iL * invG + mL * g
-                        aiR = iR * invG + mR * g
+                        val base = idx * 2
+                        val vL = pageShorts.get(base) * invVoc16
+                        val vR = pageShorts.get(base + 1) * invVoc16
+                        val remove = 1f - g
+                        aiL = inL - remove * vL
+                        aiR = inR - remove * vR
                         hasAi = true
                         if (!session.complete && cacheFrame >= ready - FADE_MARGIN_FRAMES) {
                             fadeDownEarly = true
@@ -786,7 +744,6 @@ class KaraokeAudioProcessor(
             val outR: Float
 
             if (hasAi && !fadeDownEarly && blend >= 0.999f) {
-                // Full AI cache active: zero DSP CPU cost!
                 blend = 1f
                 outL = aiL
                 outR = aiR
@@ -804,9 +761,16 @@ class KaraokeAudioProcessor(
                     outL = dspL * invB + aiL * blend
                     outR = dspR * invB + aiR * blend
                 } else {
-                    blend = 0f
-                    outL = dspL
-                    outR = dspR
+                    blend = (blend - BLEND_STEP).coerceAtLeast(0f)
+                    if (blend > 1e-4f) {
+                        val invB = 1f - blend
+                        outL = dspL * invB + inL * blend
+                        outR = dspR * invB + inR * blend
+                    } else {
+                        blend = 0f
+                        outL = dspL
+                        outR = dspR
+                    }
                 }
             }
 
@@ -814,10 +778,14 @@ class KaraokeAudioProcessor(
                 buffer.putFloat(outL.coerceIn(-1f, 1f))
                 buffer.putFloat(outR.coerceIn(-1f, 1f))
             } else {
-                buffer.putShort((outL.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
-                buffer.putShort((outR.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+                buffer.putShort((outL.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767).toShort())
+                buffer.putShort((outR.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767).toShort())
             }
             pos++
+        }
+
+        if (recordMono) {
+            rememberMono(id!!, monoScratch, frames, monoStartPos)
         }
 
         smoothedVocalGain = g
@@ -826,6 +794,192 @@ class KaraokeAudioProcessor(
 
         buffer.flip()
         outputBuffer = buffer
+    }
+
+    private var monoScratch = FloatArray(0)
+
+    private fun ensureRing(rate: Int) = synchronized(ringLock) {
+        val want = rate * RING_SECONDS
+        if (want > 0 && ring.size != want) {
+            ring = FloatArray(want)
+            ringFilled = 0
+            ringSong = null
+        }
+    }
+
+    private fun releaseRing() = synchronized(ringLock) {
+        if (ring.isNotEmpty()) {
+            ring = FloatArray(0)
+            ringFilled = 0
+            ringSong = null
+        }
+    }
+
+    private fun rememberMono(id: String, mono: FloatArray, count: Int, start: Long) = synchronized(ringLock) {
+        if (ring.isEmpty() || start < 0L) return@synchronized
+        if (ringSong != id || ringEnd != start) ringFilled = 0
+        ringSong = id
+        val size = ring.size
+        for (i in 0 until count) {
+            ring[((start + i) % size).toInt()] = mono[i]
+        }
+        ringEnd = start + count
+        ringFilled = minOf(size, ringFilled + count)
+    }
+
+    private fun ensureAlignerRunning() {
+        if (alignThread != null) return
+        synchronized(alignThreadLock) {
+            if (alignThread != null) return
+            alignThread = Thread({ alignLoop() }, "karaoke-align").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun stopAligner() {
+        synchronized(alignThreadLock) {
+            alignThread?.interrupt()
+            alignThread = null
+        }
+    }
+
+    private fun alignLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        var lastCheck = 0L
+        var misses = 0
+        while (!Thread.currentThread().isInterrupted) {
+            try {
+                Thread.sleep(if (alignedFor == null) 200L else 400L)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (!KaraokeState.enabled) {
+                releaseRing()
+                alignerParked = true
+                while (!KaraokeState.enabled) {
+                    LockSupport.parkNanos(30_000_000_000L)
+                    if (Thread.currentThread().isInterrupted) return
+                }
+                alignerParked = false
+                continue
+            }
+            val sr = sampleRateNow
+            val alignFrames = (sr * 3) / 2 // 1.5s correlation window
+            val snapshot = synchronized(ringLock) {
+                val id = ringSong
+                if (ring.isEmpty() || id == null || ringFilled < alignFrames) return@synchronized null
+                val copy = FloatArray(alignFrames)
+                val size = ring.size
+                val base = ringEnd - alignFrames
+                for (i in 0 until alignFrames) {
+                    copy[i] = ring[((base + i) % size).toInt()]
+                }
+                Triple(id, copy, base)
+            } ?: continue
+
+            val (id, music, startFrame) = snapshot
+            val locked = alignedFor == id
+            val now = System.currentTimeMillis()
+            if (locked && !recheckAlign && now - lastCheck < RECHECK_ALIGN_MS) continue
+            lastCheck = now
+            recheckAlign = false
+
+            val result = runCatching { correlateVocals(id, music, startFrame, sr) }.getOrNull() ?: continue
+            val (bestLag, rho) = result
+            if (rho >= MIN_ALIGN_MATCH) {
+                misses = 0
+                if (!locked || alignedLag != bestLag) {
+                    Timber.tag(KARAOKE_TAG).i(
+                        "Aligned Spleeter vocals for $id: lag=$bestLag frames (${bestLag * 1000 / sr}ms), rho=${"%.2f".format(rho)}"
+                    )
+                }
+                alignedLag = bestLag
+                alignedFor = id
+            } else if (rho >= 0f && locked && ++misses >= 2) {
+                Timber.tag(KARAOKE_TAG).i("Alignment drifted for $id (rho=${"%.2f".format(rho)}), re-locking")
+                alignedFor = null
+            }
+        }
+    }
+
+    private fun correlateVocals(id: String, music: FloatArray, startFrame: Long, sr: Int): Pair<Long, Float>? {
+        val session = KaraokeCacheManager.getSession(id) ?: return null
+        if (!session.file.exists() || session.sampleRate <= 0) return null
+        if (session.sampleRate != sr) return 0L to 0.5f
+
+        val maxLag = sr * MAX_LAG_MS / 1000
+        val span = music.size + 2 * maxLag
+        val readStart = startFrame - maxLag
+        val ready = session.readyFrames
+        if (readStart + span - maxLag > ready) return null
+
+        val vocMono = FloatArray(span)
+        val a = maxOf(0L, readStart)
+        val b = minOf(readStart + span, ready)
+        if (b <= a) return null
+        val avail = (b - a).toInt()
+        val raw = ByteArray(avail * BYTES_PER_CACHED_FRAME)
+        RandomAccessFile(session.file, "r").use { raf ->
+            raf.seek(CACHE_HEADER_BYTES + a * BYTES_PER_CACHED_FRAME)
+            var got = 0
+            while (got < raw.size) {
+                val n = raf.read(raw, got, raw.size - got)
+                if (n <= 0) break
+                got += n
+            }
+            val bb = ByteBuffer.wrap(raw, 0, got).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val framesGot = got / BYTES_PER_CACHED_FRAME
+            val dstOff = (a - readStart).toInt()
+            val inv = 0.5f / 32768f
+            for (i in 0 until framesGot) {
+                val l = bb.get(i * 2)
+                val r = bb.get(i * 2 + 1)
+                vocMono[dstOff + i] = (l + r) * inv
+            }
+        }
+
+        var ve = 0.0
+        for (v in vocMono) ve += v * v
+        var me = 0.0
+        for (m in music) me += m * m
+        if (ve / span < 1e-6 || me / music.size < 1e-6) return 0L to -1f
+
+        var size = 1
+        while (size < span) size = size shl 1
+        val fft = Radix4Fft(size)
+        val ar = DoubleArray(size)
+        val ai = DoubleArray(size)
+        val br = DoubleArray(size)
+        val bi = DoubleArray(size)
+        for (i in music.indices) ar[i] = music[i].toDouble()
+        for (i in vocMono.indices) br[i] = vocMono[i].toDouble()
+        fft.transform(ar, ai, inverse = false)
+        fft.transform(br, bi, inverse = false)
+        for (k in 0 until size) {
+            val re = ar[k] * br[k] + ai[k] * bi[k]
+            val im = ar[k] * bi[k] - ai[k] * br[k]
+            ar[k] = re
+            ai[k] = im
+        }
+        fft.transform(ar, ai, inverse = true)
+
+        var best = 0
+        var bestV = Double.NEGATIVE_INFINITY
+        for (l in 0..2 * maxLag) {
+            if (ar[l] > bestV) {
+                bestV = ar[l]
+                best = l
+            }
+        }
+        var ve2 = 0.0
+        for (i in best until best + music.size) {
+            val v = vocMono[i]
+            ve2 += v * v
+        }
+        val rho = (bestV / sqrt(me * ve2.coerceAtLeast(1e-12))).toFloat()
+        return (best - maxLag).toLong() to rho
     }
 
     private fun loadFrameIndex(session: KaraokeCacheSession, frame: Long): Int {
@@ -884,7 +1038,9 @@ class KaraokeAudioProcessor(
         outputBuffer = AudioProcessor.EMPTY_BUFFER
         inputEnded = false
         needsAnchor = true
+        recheckAlign = true
         aiMixBlend = 0f
+        synchronized(ringLock) { ringFilled = 0 }
         spectralDsp.reset()
         if (!KaraokeModelManager.isModelReady(context)) {
             KaraokeOnnxRuntime.unload()
@@ -893,7 +1049,10 @@ class KaraokeAudioProcessor(
 
     override fun reset() {
         flush()
+        stopAligner()
+        releaseRing()
         closeReader()
+        monoScratch = FloatArray(0)
         buffer = AudioProcessor.EMPTY_BUFFER
         inputFormat = AudioFormat.NOT_SET
         outputFormat = AudioFormat.NOT_SET
@@ -903,19 +1062,543 @@ class KaraokeAudioProcessor(
         const val READ_PAGE_FRAMES = 4096
         const val FADE_MARGIN_FRAMES = 1536L
         const val BLEND_STEP = 1f / 1440f // ~30ms smooth crossfade @48kHz
+        const val RING_SECONDS = 4
+        const val MAX_LAG_MS = 150
+        const val MIN_ALIGN_MATCH = 0.20f
+        const val RECHECK_ALIGN_MS = 20_000L
+    }
+}
+
+// Software-first MediaCodec decoder (mirrors Prism's PcmDecoder):
+// Prefers Android software codecs (c2.android.*, OMX.google.*) so background decoding never steals ExoPlayer's hardware decoder.
+private class SoftwareFirstPcmDecoder(context: Context, uri: Uri) : AutoCloseable {
+    private val extractor = MediaExtractor()
+    private val codec: MediaCodec
+    private val info = MediaCodec.BufferInfo()
+    private var inputDone = false
+    private var outputDone = false
+
+    var sampleRate: Int
+        private set
+    private var channels: Int
+    private var pcmEncoding: Int = android.media.AudioFormat.ENCODING_PCM_16BIT
+    val totalFrames: Long
+
+    private var pending = FloatArray(PIECE_FRAMES * 4)
+    private var pendingFrames = 0
+
+    init {
+        extractor.setDataSource(context, uri, null)
+        var trackIndex = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val fmt = extractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith("audio/")) {
+                trackIndex = i
+                format = fmt
+                break
+            }
+        }
+        if (trackIndex < 0 || format == null) {
+            extractor.release()
+            throw IllegalStateException("No audio track found")
+        }
+        extractor.selectTrack(trackIndex)
+        sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+        channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1) else 2
+        totalFrames = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+            format.getLong(MediaFormat.KEY_DURATION) * sampleRate / 1_000_000L
+        } else 0L
+        codec = openSoftwareFirst(format)
+    }
+
+    private fun openSoftwareFirst(format: MediaFormat): MediaCodec {
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: throw IllegalStateException("Missing MIME")
+        val all = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrDefault(emptyArray())
+            .filter { info -> !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
+        val software = all.filter {
+            (Build.VERSION.SDK_INT >= 29 && it.isSoftwareOnly) ||
+                it.name.startsWith("c2.android.") || it.name.startsWith("OMX.google.")
+        }
+        val ordered = software + all.filterNot { it in software }
+        for (ci in ordered) {
+            val c = runCatching { MediaCodec.createByCodecName(ci.name) }.getOrNull() ?: continue
+            val ok = runCatching { c.configure(format, null, null, 0); c.start() }.isSuccess
+            if (ok) return c
+            runCatching { c.release() }
+        }
+        return MediaCodec.createDecoderByType(mime).apply {
+            configure(format, null, null, 0)
+            start()
+        }
+    }
+
+    fun read(isCancelled: () -> Boolean): FloatArray? {
+        var lastProgress = System.nanoTime()
+        while (!outputDone && pendingFrames < PIECE_FRAMES) {
+            if (isCancelled()) return null
+            if (System.nanoTime() - lastProgress > STALL_NS) {
+                throw IllegalStateException("Decoder stalled")
+            }
+            var progressed = false
+            while (!inputDone) {
+                val inIdx = codec.dequeueInputBuffer(0L)
+                if (inIdx < 0) break
+                val buf = codec.getInputBuffer(inIdx) ?: break
+                val size = extractor.readSampleData(buf, 0)
+                if (size < 0) {
+                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputDone = true
+                } else {
+                    codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime.coerceAtLeast(0L), 0)
+                    extractor.advance()
+                }
+                progressed = true
+            }
+            while (true) {
+                val outIdx = codec.dequeueOutputBuffer(info, 0L)
+                if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                progressed = true
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    formatChanged()
+                    continue
+                }
+                if (outIdx < 0) continue
+                takeOutput(outIdx)
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outputDone = true
+                    break
+                }
+            }
+            if (progressed) {
+                lastProgress = System.nanoTime()
+            } else if (!outputDone) {
+                val outIdx = codec.dequeueOutputBuffer(info, 5_000L)
+                if (outIdx >= 0) {
+                    lastProgress = System.nanoTime()
+                    takeOutput(outIdx)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    formatChanged()
+                }
+            }
+        }
+        if (pendingFrames == 0) return null
+        val out = pending.copyOf(pendingFrames * 2)
+        pendingFrames = 0
+        return out
+    }
+
+    private fun formatChanged() {
+        val f = codec.outputFormat
+        if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+        if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) pcmEncoding = f.getInteger(MediaFormat.KEY_PCM_ENCODING)
+    }
+
+    private fun takeOutput(outIdx: Int) {
+        val out = codec.getOutputBuffer(outIdx)
+        if (out != null && info.size > 0) {
+            out.order(ByteOrder.nativeOrder())
+            out.position(info.offset)
+            out.limit(info.offset + info.size)
+            val ch = channels.coerceAtLeast(1)
+            val bytesPerSample = when (pcmEncoding) {
+                android.media.AudioFormat.ENCODING_PCM_FLOAT,
+                android.media.AudioFormat.ENCODING_PCM_32BIT -> 4
+                android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+                else -> 2
+            }
+            val frames = info.size / (bytesPerSample * ch)
+            if ((pendingFrames + frames) * 2 > pending.size) {
+                pending = pending.copyOf(maxOf(pending.size * 2, (pendingFrames + frames) * 2))
+            }
+            var at = pendingFrames * 2
+            when {
+                pcmEncoding == android.media.AudioFormat.ENCODING_PCM_16BIT && ch == 2 -> {
+                    val sb = out.asShortBuffer()
+                    val inv = 1f / 32768f
+                    for (i in 0 until frames * 2) pending[at + i] = sb.get() * inv
+                }
+                pcmEncoding == android.media.AudioFormat.ENCODING_PCM_FLOAT -> {
+                    for (f in 0 until frames) {
+                        val l = out.float
+                        val r = if (ch >= 2) out.float else l
+                        for (c in 2 until ch) out.float
+                        pending[at] = l; pending[at + 1] = r; at += 2
+                    }
+                }
+                pcmEncoding == android.media.AudioFormat.ENCODING_PCM_32BIT -> {
+                    val inv = 1f / 2147483648f
+                    for (f in 0 until frames) {
+                        val l = out.int * inv
+                        val r = if (ch >= 2) out.int * inv else l
+                        for (c in 2 until ch) out.int
+                        pending[at] = l; pending[at + 1] = r; at += 2
+                    }
+                }
+                pcmEncoding == android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                    val inv = 1f / 8388608f
+                    fun read24(): Float {
+                        val b0 = out.get().toInt() and 0xFF
+                        val b1 = out.get().toInt() and 0xFF
+                        val b2 = out.get().toInt()
+                        return ((b2 shl 16) or (b1 shl 8) or b0) * inv
+                    }
+                    for (f in 0 until frames) {
+                        val l = read24()
+                        val r = if (ch >= 2) read24() else l
+                        for (c in 2 until ch) read24()
+                        pending[at] = l; pending[at + 1] = r; at += 2
+                    }
+                }
+                else -> {
+                    val inv = 1f / 32768f
+                    for (f in 0 until frames) {
+                        val l = out.short * inv
+                        val r = if (ch >= 2) out.short * inv else l
+                        for (c in 2 until ch) out.short
+                        pending[at] = l; pending[at + 1] = r; at += 2
+                    }
+                }
+            }
+            pendingFrames += frames
+        }
+        codec.releaseOutputBuffer(outIdx, false)
+    }
+
+    override fun close() {
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+        runCatching { extractor.release() }
+    }
+
+    private companion object {
+        const val PIECE_FRAMES = 24_000
+        const val STALL_NS = 10_000_000_000L
+    }
+}
+
+// Decodes and resamples to 44.1kHz on its own background thread ahead of Spleeter inference
+private class AsyncPieceReader(
+    private val dec: SoftwareFirstPcmDecoder,
+    first: FloatArray,
+    private val toModel: SincResampler,
+    private val isCancelled: () -> Boolean,
+) {
+    private val queue = ArrayBlockingQueue<FloatArray>(AHEAD)
+    @Volatile private var stopped = false
+    @Volatile private var error: Throwable? = null
+
+    private val thread = Thread({
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        try {
+            var piece: FloatArray? = first
+            while (piece != null && !stopped && !isCancelled()) {
+                put(toModel.push(piece))
+                piece = dec.read { stopped || isCancelled() }
+            }
+            if (!stopped && !isCancelled()) put(toModel.finish())
+        } catch (_: InterruptedException) {
+        } catch (t: Throwable) {
+            error = t
+        } finally {
+            if (!stopped) runCatching { put(END) }
+        }
+    }, "karaoke-decode-reader").apply { isDaemon = true; start() }
+
+    private fun put(p: FloatArray) {
+        while (!stopped && !isCancelled()) {
+            if (queue.offer(p, 100L, TimeUnit.MILLISECONDS)) return
+        }
+    }
+
+    fun next(): FloatArray? {
+        while (!stopped && !isCancelled()) {
+            val p = queue.poll(100L, TimeUnit.MILLISECONDS) ?: continue
+            error?.let { throw it }
+            return if (p === END) null else p
+        }
+        return null
+    }
+
+    fun stop() {
+        stopped = true
+        thread.interrupt()
+        runCatching { thread.join(1000L) }
+    }
+
+    private companion object {
+        const val AHEAD = 6
+        val END = FloatArray(0)
+    }
+}
+
+// Deezer Spleeter 2-stems FP16 vocals separator (sherpa-onnx export, Prism LIGHT architecture):
+// - 44.1kHz stereo, N_FFT=4096, HOP=1024, BINS=1024, FRAMES=512 (~11.9s per ONNX call)
+// - Parallel 4-thread Radix-4 STFT/iSTFT + exact phase-preserving soft vocal mask + top-band extension
+private class SpleeterVocalsSeparator(
+    private val env: OrtEnvironment,
+    private val vocalsSession: OrtSession,
+) {
+    private val fft = Radix4Fft(N_FFT)
+    private val window = DoubleArray(N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / N_FFT) }
+    private val inputName = vocalsSession.inputNames.first()
+
+    private var input = FloatArray(PAD * 2 + 2 * (FRAMES * HOP + N_FFT))
+    private var inFrames = PAD
+    private var inStart = 0L
+    private var fed = 0L
+
+    private var acc = DoubleArray(2 * (FRAMES * HOP + N_FFT))
+    private var outStart = 0L
+    private var emitted = 0L
+    private var chunk = 0L
+
+    private class Scratch {
+        val re = DoubleArray(N_FFT)
+        val im = DoubleArray(N_FFT)
+        val maskedRe = Array(2) { FloatArray(SPEC) }
+        val maskedIm = Array(2) { FloatArray(SPEC) }
+    }
+
+    private val workers = WORKERS
+    private val scratch = Array(workers) { Scratch() }
+    private val specRe = Array(2) { Array(FRAMES) { FloatArray(SPEC) } }
+    private val specIm = Array(2) { Array(FRAMES) { FloatArray(SPEC) } }
+    private val mag = FloatArray(2 * FRAMES * BINS)
+    private val maskBuf = FloatArray(2 * FRAMES * BINS)
+
+    fun feed(samples: FloatArray, isCancelled: () -> Boolean): FloatArray {
+        append(samples)
+        fed += samples.size / 2
+        val out = ArrayList<FloatArray>()
+        while (!isCancelled() && inStart + inFrames >= chunkEnd(chunk)) {
+            out += runChunk(isCancelled)
+        }
+        return flatten(out)
+    }
+
+    fun finish(isCancelled: () -> Boolean): FloatArray {
+        val total = fed
+        val out = ArrayList<FloatArray>()
+        while (!isCancelled() && emitted < total) {
+            val need = (chunkEnd(chunk) - (inStart + inFrames)).coerceAtLeast(0L)
+            if (need > 0L) append(FloatArray((need * 2).toInt()))
+            out += runChunk(isCancelled)
+        }
+        return flatten(out)
+    }
+
+    private fun chunkEnd(c: Long) = ((c + 1L) * FRAMES - 1L) * HOP + N_FFT
+
+    private fun append(samples: FloatArray) {
+        val frames = samples.size / 2
+        if ((inFrames + frames) * 2 > input.size) {
+            input = input.copyOf(maxOf(input.size * 2, (inFrames + frames) * 2))
+        }
+        System.arraycopy(samples, 0, input, inFrames * 2, samples.size)
+        inFrames += frames
+    }
+
+    private fun runChunk(isCancelled: () -> Boolean): FloatArray {
+        if (isCancelled()) return FloatArray(0)
+        val t0 = System.nanoTime()
+        val first = chunk * FRAMES
+
+        parallel { w ->
+            for (f in w * FRAMES / workers until (w + 1) * FRAMES / workers) {
+                forward(scratch[w], first, f)
+            }
+        }
+        val tFft = System.nanoTime()
+        if (isCancelled()) return FloatArray(0)
+
+        val shape = longArrayOf(2L, 1L, FRAMES.toLong(), BINS.toLong())
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(mag), shape).use { x ->
+            vocalsSession.run(Collections.singletonMap(inputName, x)).use { r ->
+                val outTensor = r.get(0) as OnnxTensor
+                val fb = outTensor.floatBuffer
+                fb.rewind()
+                val count = minOf(maskBuf.size, fb.remaining())
+                fb.get(maskBuf, 0, count)
+            }
+        }
+        for (i in maskBuf.indices) {
+            maskBuf[i] = (maskBuf[i] / (mag[i] + EPS)).coerceIn(0f, 1f)
+        }
+        val tOnnx = System.nanoTime()
+        if (isCancelled()) return FloatArray(0)
+
+        ensureAcc(chunkEnd(chunk))
+        val blocks = 2 * workers
+        for (phase in 0..1) {
+            parallel { w ->
+                val b = 2 * w + phase
+                for (f in b * FRAMES / blocks until (b + 1) * FRAMES / blocks) {
+                    inverse(scratch[w], first, f)
+                }
+            }
+        }
+        val tEnd = System.nanoTime()
+
+        chunk++
+        val finalUpTo = chunk * FRAMES * HOP
+        val ready = (finalUpTo - outStart).toInt()
+        val emit = FloatArray(maxOf(0, ready) * 2)
+        var n = 0
+        for (i in 0 until ready) {
+            val song = (outStart + i) - PAD
+            if (song < 0L || song >= fed) continue
+            emit[n * 2] = (acc[i * 2] / NORM).toFloat()
+            emit[n * 2 + 1] = (acc[i * 2 + 1] / NORM).toFloat()
+            n++
+        }
+        System.arraycopy(acc, ready * 2, acc, 0, acc.size - ready * 2)
+        java.util.Arrays.fill(acc, acc.size - ready * 2, acc.size, 0.0)
+        outStart = finalUpTo
+
+        val drop = ((chunk * FRAMES * HOP) - inStart).toInt().coerceIn(0, inFrames)
+        System.arraycopy(input, drop * 2, input, 0, (inFrames - drop) * 2)
+        inFrames -= drop
+        inStart += drop
+        emitted += n
+
+        Timber.tag(KARAOKE_TAG).i(
+            "Spleeter chunk #${chunk - 1} (11.9s): fft=${(tFft - t0) / 1_000_000L}ms " +
+                "onnx=${(tOnnx - tFft) / 1_000_000L}ms ifft=${(tEnd - tOnnx) / 1_000_000L}ms " +
+                "total=${(tEnd - t0) / 1_000_000L}ms"
+        )
+        return emit.copyOf(n * 2)
+    }
+
+    private fun forward(s: Scratch, first: Long, f: Int) {
+        val re = s.re
+        val im = s.im
+        val start = ((first + f) * HOP - inStart).toInt()
+        for (n in 0 until N_FFT) {
+            val w = window[n]
+            re[n] = input[(start + n) * 2] * w
+            im[n] = input[(start + n) * 2 + 1] * w
+        }
+        fft.transform(re, im, inverse = false)
+        val lr = specRe[0][f]
+        val li = specIm[0][f]
+        val rr = specRe[1][f]
+        val ri = specIm[1][f]
+        for (k in 0 until SPEC) {
+            val j = (N_FFT - k) % N_FFT
+            lr[k] = ((re[k] + re[j]) * 0.5).toFloat()
+            li[k] = ((im[k] - im[j]) * 0.5).toFloat()
+            rr[k] = ((im[k] + im[j]) * 0.5).toFloat()
+            ri[k] = ((re[j] - re[k]) * 0.5).toFloat()
+        }
+        for (ch in 0 until 2) {
+            val a = specRe[ch][f]
+            val b = specIm[ch][f]
+            val base = (ch * FRAMES + f) * BINS
+            for (k in 0 until BINS) {
+                mag[base + k] = sqrt(a[k] * a[k] + b[k] * b[k])
+            }
+        }
+    }
+
+    private fun inverse(s: Scratch, first: Long, f: Int) {
+        for (ch in 0 until 2) {
+            val base = (ch * FRAMES + f) * BINS
+            var sum = 0f
+            for (k in EXT_FROM until BINS) sum += maskBuf[base + k]
+            val ext = sum / (BINS - EXT_FROM)
+            val mr = s.maskedRe[ch]
+            val mi = s.maskedIm[ch]
+            val sr = specRe[ch][f]
+            val si = specIm[ch][f]
+            for (k in 0 until SPEC) {
+                val m = if (k < BINS) maskBuf[base + k] else ext
+                mr[k] = sr[k] * m
+                mi[k] = si[k] * m
+            }
+        }
+        val re = s.re
+        val im = s.im
+        val lr = s.maskedRe[0]
+        val li = s.maskedIm[0]
+        val rr = s.maskedRe[1]
+        val ri = s.maskedIm[1]
+        for (k in 0 until SPEC) {
+            re[k] = (lr[k] - ri[k]).toDouble()
+            im[k] = (li[k] + rr[k]).toDouble()
+        }
+        for (k in 1 until N_FFT / 2) {
+            re[N_FFT - k] = (lr[k] + ri[k]).toDouble()
+            im[N_FFT - k] = (rr[k] - li[k]).toDouble()
+        }
+        fft.transform(re, im, inverse = true)
+        val at = ((first + f) * HOP - outStart).toInt()
+        for (n in 0 until N_FFT) {
+            val w = window[n]
+            acc[(at + n) * 2] += re[n] * w
+            acc[(at + n) * 2 + 1] += im[n] * w
+        }
+    }
+
+    private fun parallel(body: (Int) -> Unit) {
+        if (workers == 1) {
+            body(0)
+            return
+        }
+        pool.invokeAll((0 until workers).map { w -> Callable { body(w) } }).forEach { it.get() }
+    }
+
+    private fun ensureAcc(paddedEnd: Long) {
+        val need = ((paddedEnd - outStart) * 2).toInt()
+        if (need > acc.size) acc = acc.copyOf(need)
+    }
+
+    private fun flatten(list: List<FloatArray>): FloatArray {
+        val out = FloatArray(list.sumOf { it.size })
+        var at = 0
+        for (a in list) {
+            System.arraycopy(a, 0, out, at, a.size)
+            at += a.size
+        }
+        return out
+    }
+
+    companion object {
+        const val RATE = 44_100
+        const val N_FFT = 4096
+        const val HOP = 1024
+        const val BINS = 1024
+        const val FRAMES = 512
+        private const val SPEC = N_FFT / 2 + 1
+        private const val PAD = N_FFT - HOP
+        private const val EPS = 1e-10f
+        private const val NORM = 1.5
+        private const val EXT_FROM = 896
+        private val WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        private val pool by lazy {
+            Executors.newFixedThreadPool(4) { r ->
+                Thread(r, "karaoke-fft-pool").apply {
+                    isDaemon = true
+                    priority = 4
+                }
+            }
+        }
     }
 }
 
 // Fast 2048-point STFT Spectral Center Attenuation DSP (4x overlap, exact Hann^2 COLA = 1.5):
-// Suppresses strictly centered vocal bins in 150Hz..7.5kHz while preserving 100% of bass & stereo sides.
+// Instant 0ms fallback while Spleeter finishes chunk #0 or locks cross-correlation alignment.
 private class SpectralCenterDsp {
     private val n = 2048
     private val half = n / 2
     private val hop = 512
     private val invCola = 1f / 1.5f
 
-    private val fft = FastMixedRadixFft(n)
-    private val window = FloatArray(n) { i -> (0.5 * (1.0 - cos(2.0 * PI * i / n))).toFloat() }
+    private val fft = Radix4Fft(n)
+    private val window = DoubleArray(n) { i -> 0.5 * (1.0 - cos(2.0 * PI * i / n)) }
     private val bandWeight = FloatArray(half + 1)
 
     private val inL = FloatArray(n)
@@ -924,8 +1607,8 @@ private class SpectralCenterDsp {
     private val olaR = FloatArray(n)
     private val readyL = FloatArray(hop)
     private val readyR = FloatArray(hop)
-    private val zRe = FloatArray(n)
-    private val zIm = FloatArray(n)
+    private val zRe = DoubleArray(n)
+    private val zIm = DoubleArray(n)
     private var readyPos = 0
 
     var outL: Float = 0f
@@ -938,16 +1621,10 @@ private class SpectralCenterDsp {
         for (f in 0..half) {
             val hz = f * binHz
             bandWeight[f] = when {
-                hz < 150f -> 0f
-                hz < 260f -> {
-                    val t = (hz - 150f) / 110f
-                    (0.5 * (1.0 - cos(PI * t))).toFloat()
-                }
-                hz <= 4200f -> 1f
-                hz < 7500f -> {
-                    val t = (hz - 4200f) / 3300f
-                    (0.5 * (1.0 + cos(PI * t))).toFloat()
-                }
+                hz < 120f -> 0f
+                hz < 250f -> (hz - 120f) / 130f
+                hz <= 7_000f -> 1f
+                hz < 11_000f -> 1f - (hz - 7_000f) / 4_000f
                 else -> 0f
             }
         }
@@ -992,33 +1669,31 @@ private class SpectralCenterDsp {
                 val bw = bandWeight[f]
                 if (bw <= 0f) continue
                 val nf = n - f
-                val lr = 0.5f * (zRe[f] + zRe[nf])
-                val li = 0.5f * (zIm[f] - zIm[nf])
-                val rr = 0.5f * (zIm[f] + zIm[nf])
-                val ri = 0.5f * (-zRe[f] + zRe[nf])
+                val lr = 0.5f * (zRe[f] + zRe[nf]).toFloat()
+                val li = 0.5f * (zIm[f] - zIm[nf]).toFloat()
+                val rr = 0.5f * (zIm[f] + zIm[nf]).toFloat()
+                val ri = 0.5f * (-zRe[f] + zRe[nf]).toFloat()
 
-                val mr = 0.5f * (lr + rr)
-                val mi = 0.5f * (li + ri)
-                val sr = 0.5f * (lr - rr)
-                val si = 0.5f * (li - ri)
-
-                val midE = mr * mr + mi * mi
-                val sideE = sr * sr + si * si
-                val ratio = midE / (midE + sideE + 1e-12f)
-                if (ratio > 0.52f) {
-                    val norm = ((ratio - 0.52f) / 0.48f).coerceIn(0f, 1f)
-                    val mask = norm * norm * bw
+                val corr = lr * rr + li * ri
+                val pow = 0.5f * (lr * lr + li * li + rr * rr + ri * ri)
+                val ratio = corr / (pow + 1e-10f)
+                if (ratio > 0.60f) {
+                    val mask = ((ratio - 0.60f) / 0.40f).coerceIn(0f, 1f) * bw
                     val gain = 1f - mask * remove
+                    val mr = 0.5f * (lr + rr)
+                    val mi = 0.5f * (li + ri)
+                    val sr = 0.5f * (lr - rr)
+                    val si = 0.5f * (li - ri)
                     val nmr = mr * gain
                     val nmi = mi * gain
                     val olr = nmr + sr
                     val oli = nmi + si
                     val orr = nmr - sr
                     val ori = nmi - si
-                    zRe[f] = olr - ori
-                    zIm[f] = oli + orr
-                    zRe[nf] = olr + ori
-                    zIm[nf] = -oli + orr
+                    zRe[f] = (olr - ori).toDouble()
+                    zIm[f] = (oli + orr).toDouble()
+                    zRe[nf] = (olr + ori).toDouble()
+                    zIm[nf] = (-oli + orr).toDouble()
                 }
             }
         }
@@ -1026,8 +1701,8 @@ private class SpectralCenterDsp {
         fft.transform(zRe, zIm, inverse = true)
         for (i in 0 until n) {
             val w = window[i]
-            olaL[i] += zRe[i] * w
-            olaR[i] += zIm[i] * w
+            olaL[i] += (zRe[i] * w).toFloat()
+            olaR[i] += (zIm[i] * w).toFloat()
         }
         for (i in 0 until hop) {
             readyL[i] = olaL[i] * invCola
@@ -1042,615 +1717,221 @@ private class SpectralCenterDsp {
     }
 }
 
-internal class KaraokeReadyChunk(
-    val mixL: ShortArray,
-    val mixR: ShortArray,
-    val instL: ShortArray,
-    val instR: ShortArray,
-) {
-    val length: Int get() = mixL.size
-}
+// In-place Radix-4 complex FFT (power-of-two sizes; 6 passes for 4096 instead of 12)
+private class Radix4Fft(val n: Int) {
+    init { require(n >= 2 && (n and (n - 1)) == 0) { "FFT size must be a power of two" } }
 
-internal class KaraokeOverlapTail(fade: Int) {
-    val mixL = FloatArray(fade)
-    val mixR = FloatArray(fade)
-    val instL = FloatArray(fade)
-    val instR = FloatArray(fade)
+    private val levels = Integer.numberOfTrailingZeros(n)
+    private val half = n / 2
+    private val cosT = DoubleArray(half) { cos(2.0 * PI * it / n) }
+    private val sinT = DoubleArray(half) { sin(2.0 * PI * it / n) }
+    private val rev = IntArray(n) { Integer.reverse(it) ushr (32 - levels) }
 
-    fun clear() {
-        mixL.fill(0f)
-        mixR.fill(0f)
-        instL.fill(0f)
-        instR.fill(0f)
-    }
-}
-
-// Shared UVR-MDX-NET ONNX inference engine with native hop=1024 and Radix-3x5x512 FFT
-internal class SharedMdxEngine(
-    private val env: OrtEnvironment,
-    private val session: OrtSession,
-) {
-    private val inferLock = Any()
-    @Volatile private var closed = false
-
-    val inputName: String
-    val dimF: Int
-    val dimT: Int
-    val nFft: Int
-    val hop: Int = 1024
-    val chunkSize: Int
-    private val pad: Int
-    private val totalPadLen: Int
-    private val window: FloatArray
-    private val invWsum: FloatArray
-    private val fft: FastMixedRadixFft
-
-    private val planeSize: Int
-    private val inArr: FloatArray
-    private val outArr: FloatArray
-    private val inDirectBuf: FloatBuffer
-    private val zRe: FloatArray
-    private val zIm: FloatArray
-    private val accL: FloatArray
-    private val accR: FloatArray
-    private val instL: FloatArray
-    private val instR: FloatArray
-
-    private var modelOutputsVocals = false
-    private var polarityLocked = false
-    private val compensate = 1.035f
-
-    init {
-        val entry = session.inputInfo.entries.first()
-        inputName = entry.key
-        val shape = (entry.value.info as? TensorInfo)?.shape
-        dimF = shape?.getOrNull(2)?.toInt()?.takeIf { it > 0 } ?: 2048
-        dimT = shape?.getOrNull(3)?.toInt()?.takeIf { it > 0 } ?: 256
-        nFft = when (dimF) {
-            2048 -> 7680
-            3072 -> 6144
-            else -> (dimF * 2).coerceAtLeast(4096)
-        }
-        pad = nFft / 2
-        chunkSize = hop * (dimT - 1)
-        totalPadLen = chunkSize + 2 * pad
-        window = FloatArray(nFft) { n ->
-            (0.5 * (1.0 - cos(2.0 * PI * n / nFft))).toFloat()
-        }
-        val wsum = DoubleArray(totalPadLen)
-        for (t in 0 until dimT) {
-            val s = t * hop
-            for (n in 0 until nFft) {
-                val wv = window[n].toDouble()
-                wsum[s + n] += wv * wv
+    fun transform(re: DoubleArray, im: DoubleArray, inverse: Boolean = false) {
+        for (i in 0 until n) {
+            val j = rev[i]
+            if (j > i) {
+                var t = re[i]; re[i] = re[j]; re[j] = t
+                t = im[i]; im[i] = im[j]; im[j] = t
             }
         }
-        invWsum = FloatArray(chunkSize) { i ->
-            val d = wsum[pad + i]
-            if (d > 1e-8) (1.0 / d).toFloat() else 0f
-        }
-        fft = FastMixedRadixFft(nFft)
-        planeSize = dimF * dimT
-        inArr = FloatArray(4 * planeSize)
-        outArr = FloatArray(4 * planeSize)
-        inDirectBuf = ByteBuffer.allocateDirect(4 * planeSize * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-        zRe = FloatArray(nFft)
-        zIm = FloatArray(nFft)
-        accL = FloatArray(totalPadLen)
-        accR = FloatArray(totalPadLen)
-        instL = FloatArray(chunkSize)
-        instR = FloatArray(chunkSize)
-    }
-
-    fun processChunk(
-        chunkL: FloatArray,
-        chunkR: FloatArray,
-        validLen: Int,
-        chunkIdx: Int,
-        isEos: Boolean,
-        margin: Int,
-        fade: Int,
-        tail: KaraokeOverlapTail,
-        isCancelled: () -> Boolean,
-    ): KaraokeReadyChunk? = synchronized(inferLock) {
-        if (closed || isCancelled()) return null
-        if (chunkL.size != chunkSize || chunkR.size != chunkSize) return null
-        if (chunkIdx == 0) tail.clear()
-
-        val t0 = System.nanoTime()
-        val p0 = 0
-        val p1 = planeSize
-        val p2 = 2 * planeSize
-        val p3 = 3 * planeSize
-
-        for (t in 0 until dimT) {
-            val base = t * hop - pad
-            for (i in 0 until nFft) {
-                var idx = base + i
-                if (idx < 0) idx = -idx
-                else if (idx >= chunkSize) idx = 2 * chunkSize - 2 - idx
-                val wv = window[i]
-                zRe[i] = chunkL[idx] * wv
-                zIm[i] = chunkR[idx] * wv
-            }
-            fft.transform(zRe, zIm, inverse = false)
-            for (f in 0 until dimF) {
-                val nf = if (f == 0) 0 else nFft - f
-                val outIdx = f * dimT + t
-                inArr[p0 + outIdx] = 0.5f * (zRe[f] + zRe[nf])
-                inArr[p1 + outIdx] = 0.5f * (zIm[f] - zIm[nf])
-                inArr[p2 + outIdx] = 0.5f * (zIm[f] + zIm[nf])
-                inArr[p3 + outIdx] = 0.5f * (-zRe[f] + zRe[nf])
-            }
-        }
-        val tStft = System.nanoTime()
-        if (closed || isCancelled()) return null
-
-        inDirectBuf.clear()
-        inDirectBuf.put(inArr)
-        inDirectBuf.flip()
-        val tensorShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
-        OnnxTensor.createTensor(env, inDirectBuf, tensorShape).use { inputTensor ->
-            session.run(Collections.singletonMap(inputName, inputTensor)).use { result ->
-                val outTensor = result.get(0) as OnnxTensor
-                val outFb = outTensor.floatBuffer
-                outFb.rewind()
-                val count = min(outArr.size, outFb.remaining())
-                outFb.get(outArr, 0, count)
-            }
-        }
-        val tOnnx = System.nanoTime()
-        if (closed || isCancelled()) return null
-
-        if (!polarityLocked) {
-            var bassOut = 0.0
-            var bassRes = 0.0
-            val fEnd = min(18, dimF)
-            for (f in 5 until fEnd) {
-                val row = f * dimT
-                for (t in 0 until dimT) {
-                    val idx = row + t
-                    val y0 = outArr[p0 + idx]; val y1 = outArr[p1 + idx]
-                    val y2 = outArr[p2 + idx]; val y3 = outArr[p3 + idx]
-                    val r0 = inArr[p0 + idx] - y0; val r1 = inArr[p1 + idx] - y1
-                    val r2 = inArr[p2 + idx] - y2; val r3 = inArr[p3 + idx] - y3
-                    bassOut += (y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3).toDouble()
-                    bassRes += (r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3).toDouble()
-                }
-            }
-            val maxBass = if (bassOut > bassRes) bassOut else bassRes
-            if (maxBass > 1e2) {
-                if (bassOut < bassRes * 0.35) {
-                    modelOutputsVocals = true
-                    polarityLocked = true
-                    Timber.tag(KARAOKE_TAG).i(
-                        "Detected ONNX stem polarity: VOCALS (bassOut=${bassOut.toLong()}, bassRes=${bassRes.toLong()})"
-                    )
-                } else if (bassRes < bassOut * 0.35) {
-                    modelOutputsVocals = false
-                    polarityLocked = true
-                    Timber.tag(KARAOKE_TAG).i(
-                        "Detected ONNX stem polarity: INSTRUMENTAL (bassOut=${bassOut.toLong()}, bassRes=${bassRes.toLong()})"
-                    )
-                }
-            }
-        }
-
-        accL.fill(0f)
-        accR.fill(0f)
-        val half = nFft / 2
-        val maxF = min(dimF, half)
-        for (t in 0 until dimT) {
-            zRe.fill(0f)
-            zIm.fill(0f)
-            run {
-                val lr = outArr[p0 + t]; val li = outArr[p1 + t]
-                val rr = outArr[p2 + t]; val ri = outArr[p3 + t]
-                zRe[0] = lr - ri
-                zIm[0] = li + rr
-            }
-            for (f in 1 until maxF) {
-                val idx = f * dimT + t
-                val lr = outArr[p0 + idx]; val li = outArr[p1 + idx]
-                val rr = outArr[p2 + idx]; val ri = outArr[p3 + idx]
-                zRe[f] = lr - ri
-                zIm[f] = li + rr
-                zRe[nFft - f] = lr + ri
-                zIm[nFft - f] = -li + rr
-            }
-            fft.transform(zRe, zIm, inverse = true)
-            val s = t * hop
-            for (i in 0 until nFft) {
-                val wv = window[i]
-                accL[s + i] += zRe[i] * wv
-                accR[s + i] += zIm[i] * wv
-            }
-        }
-
-        if (modelOutputsVocals) {
-            for (i in 0 until chunkSize) {
-                val scale = invWsum[i] * compensate
-                instL[i] = chunkL[i] - accL[pad + i] * scale
-                instR[i] = chunkR[i] - accR[pad + i] * scale
-            }
-        } else {
-            for (i in 0 until chunkSize) {
-                val scale = invWsum[i] * compensate
-                instL[i] = accL[pad + i] * scale
-                instR[i] = accR[pad + i] * scale
-            }
-        }
-
-        val tEnd = System.nanoTime()
-        Timber.tag(KARAOKE_TAG).i(
-            "BG ONNX chunk #$chunkIdx stft=${(tStft - t0) / 1_000_000L}ms " +
-                "onnx=${(tOnnx - tStft) / 1_000_000L}ms istft=${(tEnd - tOnnx) / 1_000_000L}ms " +
-                "total=${(tEnd - t0) / 1_000_000L}ms"
-        )
-
-        return buildReadyChunk(chunkL, chunkR, instL, instR, validLen, chunkIdx, isEos, margin, fade, tail)
-    }
-
-    private fun pack16(v: Float): Short = (v.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-
-    private fun buildReadyChunk(
-        mixL: FloatArray,
-        mixR: FloatArray,
-        instL: FloatArray,
-        instR: FloatArray,
-        validLen: Int,
-        chunkIdx: Int,
-        isEos: Boolean,
-        margin: Int,
-        fade: Int,
-        tail: KaraokeOverlapTail,
-    ): KaraokeReadyChunk {
-        if (chunkIdx == 0) {
-            val emitLen = if (isEos) validLen else chunkSize - margin - fade
-            val outML = ShortArray(emitLen)
-            val outMR = ShortArray(emitLen)
-            val outIL = ShortArray(emitLen)
-            val outIR = ShortArray(emitLen)
-            for (i in 0 until emitLen) {
-                outML[i] = pack16(mixL[i])
-                outMR[i] = pack16(mixR[i])
-                outIL[i] = pack16(instL[i])
-                outIR[i] = pack16(instR[i])
-            }
-            if (!isEos) {
-                System.arraycopy(mixL, emitLen, tail.mixL, 0, fade)
-                System.arraycopy(mixR, emitLen, tail.mixR, 0, fade)
-                System.arraycopy(instL, emitLen, tail.instL, 0, fade)
-                System.arraycopy(instR, emitLen, tail.instR, 0, fade)
-            }
-            return KaraokeReadyChunk(outML, outMR, outIL, outIR)
-        }
-
-        val fadeStart = margin - fade
-        val cfEnd = if (isEos) min(margin, validLen) else margin
-        val cfLen = (cfEnd - fadeStart).coerceAtLeast(0)
-        val bodyStart = margin
-        val bodyEnd = if (isEos) validLen else chunkSize - margin - fade
-        val bodyLen = (bodyEnd - bodyStart).coerceAtLeast(0)
-        val totalOut = cfLen + bodyLen
-
-        val outML = ShortArray(totalOut)
-        val outMR = ShortArray(totalOut)
-        val outIL = ShortArray(totalOut)
-        val outIR = ShortArray(totalOut)
-
-        val invFade = 1f / fade.toFloat()
-        for (i in 0 until cfLen) {
-            val wCur = i * invFade
-            val wPrev = 1f - wCur
-            val src = fadeStart + i
-            outML[i] = pack16(tail.mixL[i] * wPrev + mixL[src] * wCur)
-            outMR[i] = pack16(tail.mixR[i] * wPrev + mixR[src] * wCur)
-            outIL[i] = pack16(tail.instL[i] * wPrev + instL[src] * wCur)
-            outIR[i] = pack16(tail.instR[i] * wPrev + instR[src] * wCur)
-        }
-
-        for (i in 0 until bodyLen) {
-            val src = bodyStart + i
-            val dst = cfLen + i
-            outML[dst] = pack16(mixL[src])
-            outMR[dst] = pack16(mixR[src])
-            outIL[dst] = pack16(instL[src])
-            outIR[dst] = pack16(instR[src])
-        }
-
-        if (!isEos) {
-            System.arraycopy(mixL, bodyEnd, tail.mixL, 0, fade)
-            System.arraycopy(mixR, bodyEnd, tail.mixR, 0, fade)
-            System.arraycopy(instL, bodyEnd, tail.instL, 0, fade)
-            System.arraycopy(instR, bodyEnd, tail.instR, 0, fade)
-        }
-
-        return KaraokeReadyChunk(outML, outMR, outIL, outIR)
-    }
-
-    fun close() = synchronized(inferLock) {
-        if (!closed) {
-            closed = true
-            runCatching { session.close() }
-        }
-    }
-}
-
-private class FastMixedRadixFft(private val n: Int) {
-    private val p: Int = n and -n
-    private val m: Int = n / p
-    private val bitRev = IntArray(p)
-    private val subRe = Array(m) { FloatArray(p) }
-    private val subIm = Array(m) { FloatArray(p) }
-    private val twRe = FloatArray(m * p)
-    private val twIm = FloatArray(m * p)
-
-    private val r2TwRe: Array<FloatArray>
-    private val r2TwIm: Array<FloatArray>
-
-    private val w15Re = FloatArray(15)
-    private val w15Im = FloatArray(15)
-    private val tmpRe = FloatArray(m)
-    private val tmpIm = FloatArray(m)
-    private val gRe = FloatArray(15)
-    private val gIm = FloatArray(15)
-
-    private val dftRe = if (m != 1 && m != 3 && m != 15) FloatArray(m * m) else FloatArray(0)
-    private val dftIm = if (m != 1 && m != 3 && m != 15) FloatArray(m * m) else FloatArray(0)
-
-    private val c3 = -0.5f
-    private val s3 = (-sqrt(3.0) / 2.0).toFloat()
-    private val c51 = cos(2.0 * PI / 5.0).toFloat()
-    private val s51 = (-sin(2.0 * PI / 5.0)).toFloat()
-    private val c52 = cos(4.0 * PI / 5.0).toFloat()
-    private val s52 = (-sin(4.0 * PI / 5.0)).toFloat()
-
-    init {
-        val bits = p.countTrailingZeroBits()
-        for (i in 0 until p) {
-            var r = 0
-            var x = i
-            for (b in 0 until bits) {
-                r = (r shl 1) or (x and 1)
-                x = x ushr 1
-            }
-            bitRev[i] = r
-        }
-        r2TwRe = Array(bits) { stage ->
-            val half = 1 shl stage
-            val len = half shl 1
-            FloatArray(half) { k -> cos(-2.0 * PI * k / len).toFloat() }
-        }
-        r2TwIm = Array(bits) { stage ->
-            val half = 1 shl stage
-            val len = half shl 1
-            FloatArray(half) { k -> sin(-2.0 * PI * k / len).toFloat() }
-        }
-        for (r in 0 until m) {
-            for (k in 0 until p) {
-                val ang = -2.0 * PI * r * k / n
-                twRe[r * p + k] = cos(ang).toFloat()
-                twIm[r * p + k] = sin(ang).toFloat()
-            }
-        }
-        for (r3 in 0 until 3) {
-            for (q5 in 0 until 5) {
-                val ang = -2.0 * PI * r3 * q5 / 15.0
-                w15Re[r3 * 5 + q5] = cos(ang).toFloat()
-                w15Im[r3 * 5 + q5] = sin(ang).toFloat()
-            }
-        }
-        if (dftRe.isNotEmpty()) {
-            for (q in 0 until m) {
-                for (r in 0 until m) {
-                    val ang = -2.0 * PI * r * q / m
-                    dftRe[q * m + r] = cos(ang).toFloat()
-                    dftIm[q * m + r] = sin(ang).toFloat()
-                }
-            }
-        }
-    }
-
-    private fun radix2(re: FloatArray, im: FloatArray, imSign: Float) {
-        for (i in 0 until p) {
-            val j = bitRev[i]
-            if (i < j) {
-                val tr = re[i]; re[i] = re[j]; re[j] = tr
-                val ti = im[i]; im[i] = im[j]; im[j] = ti
-            }
-        }
-        val stages = r2TwRe.size
-        for (stage in 0 until stages) {
-            val half = 1 shl stage
-            val len = half shl 1
-            val wre = r2TwRe[stage]
-            val wim = r2TwIm[stage]
+        val sign = if (inverse) 1.0 else -1.0
+        var quarter = 1
+        if (levels % 2 == 1) {
             var i = 0
-            while (i < p) {
-                for (k in 0 until half) {
-                    val idx1 = i + k
-                    val idx2 = idx1 + half
-                    val wr = wre[k]
-                    val wi = wim[k] * imSign
-                    val vr = re[idx2]
-                    val vi = im[idx2]
-                    val tr = vr * wr - vi * wi
-                    val ti = vr * wi + vi * wr
-                    val ur = re[idx1]
-                    val ui = im[idx1]
-                    re[idx1] = ur + tr
-                    im[idx1] = ui + ti
-                    re[idx2] = ur - tr
-                    im[idx2] = ui - ti
-                }
-                i += len
+            while (i < n) {
+                val r = re[i + 1]; val m = im[i + 1]
+                re[i + 1] = re[i] - r; im[i + 1] = im[i] - m
+                re[i] += r; im[i] += m
+                i += 2
             }
+            quarter = 2
         }
-    }
-
-    fun transform(re: FloatArray, im: FloatArray, inverse: Boolean) {
-        val imSign = if (inverse) -1f else 1f
-        if (m == 1) {
-            radix2(re, im, imSign)
-            if (inverse) {
-                val invN = 1f / n.toFloat()
-                for (i in 0 until n) {
-                    re[i] *= invN
-                    im[i] *= invN
+        while (quarter * 4 <= n) {
+            val size = quarter * 4
+            val step = n / size
+            var i = 0
+            while (i < n) {
+                for (k in 0 until quarter) {
+                    val a = i + k; val b = a + quarter; val c = b + quarter; val d = c + quarter
+                    val k1 = k * step
+                    val c1 = cosT[k1]; val s1 = sign * sinT[k1]
+                    val k2 = 2 * k1
+                    val c2 = cosT[k2]; val s2 = sign * sinT[k2]
+                    val k3 = 3 * k1
+                    val c3: Double
+                    val s3: Double
+                    if (k3 < half) {
+                        c3 = cosT[k3]; s3 = sign * sinT[k3]
+                    } else {
+                        c3 = -cosT[k3 - half]; s3 = -sign * sinT[k3 - half]
+                    }
+                    val t0r = re[a]; val t0i = im[a]
+                    val t1r = re[c] * c1 - im[c] * s1; val t1i = re[c] * s1 + im[c] * c1
+                    val t2r = re[b] * c2 - im[b] * s2; val t2i = re[b] * s2 + im[b] * c2
+                    val t3r = re[d] * c3 - im[d] * s3; val t3i = re[d] * s3 + im[d] * c3
+                    val ar = t0r + t2r; val ai = t0i + t2i
+                    val br = t0r - t2r; val bi = t0i - t2i
+                    val cr = t1r + t3r; val ci = t1i + t3i
+                    val dr = -sign * (t1i - t3i); val di = sign * (t1r - t3r)
+                    re[a] = ar + cr; im[a] = ai + ci
+                    re[b] = br + dr; im[b] = bi + di
+                    re[c] = ar - cr; im[c] = ai - ci
+                    re[d] = br - dr; im[d] = bi - di
                 }
+                i += size
             }
-            return
+            quarter = size
         }
-
-        for (r in 0 until m) {
-            val sr = subRe[r]
-            val si = subIm[r]
-            var src = r
-            for (k in 0 until p) {
-                sr[k] = re[src]
-                si[k] = im[src]
-                src += m
-            }
-            radix2(sr, si, imSign)
-        }
-
-        val invN = if (inverse) 1f / n.toFloat() else 1f
-        val ss3 = s3 * imSign
-        val ss51 = s51 * imSign
-        val ss52 = s52 * imSign
-
-        when (m) {
-            15 -> {
-                for (k in 0 until p) {
-                    for (r in 0 until 15) {
-                        val twIdx = r * p + k
-                        val c = twRe[twIdx]
-                        val s = twIm[twIdx] * imSign
-                        val sr = subRe[r][k]
-                        val si = subIm[r][k]
-                        tmpRe[r] = sr * c - si * s
-                        tmpIm[r] = sr * s + si * c
-                    }
-                    for (r3 in 0 until 3) {
-                        val x0r = tmpRe[r3]; val x0i = tmpIm[r3]
-                        val x1r = tmpRe[r3 + 3]; val x1i = tmpIm[r3 + 3]
-                        val x2r = tmpRe[r3 + 6]; val x2i = tmpIm[r3 + 6]
-                        val x3r = tmpRe[r3 + 9]; val x3i = tmpIm[r3 + 9]
-                        val x4r = tmpRe[r3 + 12]; val x4i = tmpIm[r3 + 12]
-
-                        val t1r = x1r + x4r; val t1i = x1i + x4i
-                        val t2r = x2r + x3r; val t2i = x2i + x3i
-                        val t3r = x1r - x4r; val t3i = x1i - x4i
-                        val t4r = x2r - x3r; val t4i = x2i - x3i
-
-                        val a1r = x0r + c51 * t1r + c52 * t2r
-                        val a1i = x0i + c51 * t1i + c52 * t2i
-                        val a2r = x0r + c52 * t1r + c51 * t2r
-                        val a2i = x0i + c52 * t1i + c51 * t2i
-                        val b1r = ss51 * t3r + ss52 * t4r
-                        val b1i = ss51 * t3i + ss52 * t4i
-                        val b2r = ss52 * t3r - ss51 * t4r
-                        val b2i = ss52 * t3i - ss51 * t4i
-
-                        val row = r3 * 5
-                        gRe[row] = x0r + t1r + t2r
-                        gIm[row] = x0i + t1i + t2i
-                        run {
-                            val ur = a1r - b1i; val ui = a1i + b1r
-                            val c = w15Re[row + 1]; val s = w15Im[row + 1] * imSign
-                            gRe[row + 1] = ur * c - ui * s
-                            gIm[row + 1] = ur * s + ui * c
-                        }
-                        run {
-                            val ur = a2r - b2i; val ui = a2i + b2r
-                            val c = w15Re[row + 2]; val s = w15Im[row + 2] * imSign
-                            gRe[row + 2] = ur * c - ui * s
-                            gIm[row + 2] = ur * s + ui * c
-                        }
-                        run {
-                            val ur = a2r + b2i; val ui = a2i - b2r
-                            val c = w15Re[row + 3]; val s = w15Im[row + 3] * imSign
-                            gRe[row + 3] = ur * c - ui * s
-                            gIm[row + 3] = ur * s + ui * c
-                        }
-                        run {
-                            val ur = a1r + b1i; val ui = a1i - b1r
-                            val c = w15Re[row + 4]; val s = w15Im[row + 4] * imSign
-                            gRe[row + 4] = ur * c - ui * s
-                            gIm[row + 4] = ur * s + ui * c
-                        }
-                    }
-                    for (q5 in 0 until 5) {
-                        val x0r = gRe[q5]; val x0i = gIm[q5]
-                        val x1r = gRe[5 + q5]; val x1i = gIm[5 + q5]
-                        val x2r = gRe[10 + q5]; val x2i = gIm[10 + q5]
-                        val sr = x1r + x2r; val si = x1i + x2i
-                        val dr = x1r - x2r; val di = x1i - x2i
-                        val tr = x0r + c3 * sr; val ti = x0i + c3 * si
-                        val i0 = k + q5 * p
-                        val i1 = i0 + 5 * p
-                        val i2 = i0 + 10 * p
-                        re[i0] = (x0r + sr) * invN
-                        im[i0] = (x0i + si) * invN
-                        re[i1] = (tr - ss3 * di) * invN
-                        im[i1] = (ti + ss3 * dr) * invN
-                        re[i2] = (tr + ss3 * di) * invN
-                        im[i2] = (ti - ss3 * dr) * invN
-                    }
-                }
-            }
-            3 -> {
-                for (k in 0 until p) {
-                    val x0r = subRe[0][k]; val x0i = subIm[0][k]
-                    val c1 = twRe[p + k]; val s1 = twIm[p + k] * imSign
-                    val sr1 = subRe[1][k]; val si1 = subIm[1][k]
-                    val x1r = sr1 * c1 - si1 * s1; val x1i = sr1 * s1 + si1 * c1
-                    val c2 = twRe[2 * p + k]; val s2 = twIm[2 * p + k] * imSign
-                    val sr2 = subRe[2][k]; val si2 = subIm[2][k]
-                    val x2r = sr2 * c2 - si2 * s2; val x2i = sr2 * s2 + si2 * c2
-
-                    val sr = x1r + x2r; val si = x1i + x2i
-                    val dr = x1r - x2r; val di = x1i - x2i
-                    val tr = x0r + c3 * sr; val ti = x0i + c3 * si
-                    re[k] = (x0r + sr) * invN
-                    im[k] = (x0i + si) * invN
-                    re[k + p] = (tr - ss3 * di) * invN
-                    im[k + p] = (ti + ss3 * dr) * invN
-                    re[k + 2 * p] = (tr + ss3 * di) * invN
-                    im[k + 2 * p] = (ti - ss3 * dr) * invN
-                }
-            }
-            else -> {
-                for (k in 0 until p) {
-                    for (r in 0 until m) {
-                        val twIdx = r * p + k
-                        val c = twRe[twIdx]
-                        val s = twIm[twIdx] * imSign
-                        val sr = subRe[r][k]
-                        val si = subIm[r][k]
-                        tmpRe[r] = sr * c - si * s
-                        tmpIm[r] = sr * s + si * c
-                    }
-                    for (q in 0 until m) {
-                        var accRe = 0f
-                        var accIm = 0f
-                        val base = q * m
-                        for (r in 0 until m) {
-                            val c = dftRe[base + r]
-                            val s = dftIm[base + r] * imSign
-                            accRe += tmpRe[r] * c - tmpIm[r] * s
-                            accIm += tmpRe[r] * s + tmpIm[r] * c
-                        }
-                        val outIdx = k + q * p
-                        re[outIdx] = accRe * invN
-                        im[outIdx] = accIm * invN
-                    }
-                }
+        if (inverse) {
+            val s = 1.0 / n
+            for (i in 0 until n) {
+                re[i] *= s
+                im[i] *= s
             }
         }
     }
 }
 
+// Streaming zero-phase Kaiser-windowed polyphase sinc resampler (exact sample alignment for vocal subtraction)
+private class SincResampler(private val channels: Int, private val from: Int, private val to: Int) {
+    private val ratio = from.toDouble() / to
+    private val cutoff = minOf(1.0, to.toDouble() / from)
+    private val reach = (ZEROS / cutoff).toInt() + 1
+    private var buf = FloatArray(0)
+    private var bufFrames = 0
+    private var bufStart = 0L
+    private var outIndex = 0L
+    private var ended = false
+
+    private val gcd = gcd(from, to)
+    private val up = to / gcd
+    private val down = from / gcd
+    private val taps = 2 * reach
+    private val phases: Array<FloatArray>? = if (from != to && up in 1..MAX_PHASES) Array(up) { p ->
+        val frac = p.toDouble() / up
+        val h = DoubleArray(taps) { i -> kernel((frac - (i - reach + 1)) * cutoff) }
+        val sum = h.sum()
+        FloatArray(taps) { (h[it] / sum).toFloat() }
+    } else null
+
+    fun push(input: FloatArray): FloatArray {
+        if (from == to) return input
+        append(input, input.size / channels)
+        return produce()
+    }
+
+    fun finish(): FloatArray {
+        if (from == to) return FloatArray(0)
+        ended = true
+        return produce()
+    }
+
+    private fun append(input: FloatArray, frames: Int) {
+        if (bufFrames + frames > buf.size / channels) {
+            buf = buf.copyOf(maxOf(buf.size * 2, (bufFrames + frames) * channels))
+        }
+        System.arraycopy(input, 0, buf, bufFrames * channels, frames * channels)
+        bufFrames += frames
+    }
+
+    private fun produce(): FloatArray {
+        val totalIn = bufStart + bufFrames
+        val out = ArrayList<FloatArray>()
+        var count = 0
+        val block = FloatArray(4096 * channels)
+        var n = 0
+        while (true) {
+            val t = outIndex * ratio
+            val last = t.toLong() + reach
+            if (!ended && last >= totalIn) break
+            if (ended && t >= totalIn) break
+            val first = (if (phases != null) outIndex * down / up else t.toLong()) - reach + 1
+            if (phases != null && first >= bufStart && first + taps <= totalIn) {
+                val h = phases[((outIndex * down) % up).toInt()]
+                val base = ((first - bufStart) * channels).toInt()
+                for (ch in 0 until channels) {
+                    var acc = 0f
+                    var at = base + ch
+                    for (i in 0 until taps) {
+                        acc += buf[at] * h[i]
+                        at += channels
+                    }
+                    block[n * channels + ch] = acc
+                }
+            } else {
+                for (ch in 0 until channels) {
+                    var acc = 0.0
+                    var norm = 0.0
+                    val center = t.toLong()
+                    for (k in center - reach + 1..center + reach) {
+                        if (k < 0L || k >= totalIn || k < bufStart) continue
+                        val w = kernel((t - k) * cutoff)
+                        if (w == 0.0) continue
+                        acc += buf[((k - bufStart) * channels + ch).toInt()] * w
+                        norm += w
+                    }
+                    block[n * channels + ch] = if (norm != 0.0) (acc / norm).toFloat() else 0f
+                }
+            }
+            n++; count++; outIndex++
+            if (n == 4096) {
+                out += block.copyOf()
+                n = 0
+            }
+        }
+        if (n > 0) out += block.copyOf(n * channels)
+        val keepFrom = ((outIndex * ratio).toLong() - reach - 1L).coerceAtLeast(bufStart)
+        val drop = (keepFrom - bufStart).toInt()
+        if (drop > 0) {
+            System.arraycopy(buf, drop * channels, buf, 0, (bufFrames - drop) * channels)
+            bufFrames -= drop
+            bufStart += drop
+        }
+        val result = FloatArray(count * channels)
+        var at = 0
+        for (b in out) {
+            System.arraycopy(b, 0, result, at, b.size)
+            at += b.size
+        }
+        return result
+    }
+
+    companion object {
+        private const val MAX_PHASES = 4096
+        private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+        private const val ZEROS = 32
+        private const val PER_UNIT = 512
+        private const val BETA = 8.0
+        private val table: DoubleArray by lazy {
+            DoubleArray(ZEROS * PER_UNIT + 2) { i ->
+                val x = i.toDouble() / PER_UNIT
+                if (x >= ZEROS) 0.0 else {
+                    val sinc = if (x == 0.0) 1.0 else sin(PI * x) / (PI * x)
+                    val r = x / ZEROS
+                    sinc * bessel0(BETA * sqrt(1.0 - r * r)) / bessel0(BETA)
+                }
+            }
+        }
+
+        private fun kernel(x: Double): Double {
+            val a = abs(x) * PER_UNIT
+            val i = a.toInt()
+            if (i >= ZEROS * PER_UNIT) return 0.0
+            val f = a - i
+            return table[i] * (1.0 - f) + table[i + 1] * f
+        }
+
+        private fun bessel0(x: Double): Double {
+            var sum = 1.0
+            var term = 1.0
+            var k = 1
+            while (term > 1e-12 * sum) {
+                term *= (x / (2.0 * k)) * (x / (2.0 * k))
+                sum += term
+                k++
+            }
+            return sum
+        }
+    }
+}
