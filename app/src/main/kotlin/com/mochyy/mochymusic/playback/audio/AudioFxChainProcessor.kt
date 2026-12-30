@@ -55,6 +55,9 @@ class AudioFxChainProcessor(
             }
         }
 
+        // Karaoke runs FIRST on raw decoded PCM so vocal subtraction matches exact gain & phase
+        // before EQ, normalization (loudness), spatial, or reverb alter the signal.
+        tryConfigure(BitKaraoke, karaoke)
         tryConfigure(BitEq, eq)
         tryConfigure(BitMixer, mixer)
         tryConfigure(BitStage, stage)
@@ -66,7 +69,6 @@ class AudioFxChainProcessor(
         tryConfigure(BitSilence, silence)
         tryConfigure(BitHaptic, haptic)
         tryConfigure(BitCrossmix, crossmix)
-        tryConfigure(BitKaraoke, karaoke)
 
         pendingMask = mask
         configuredOutput = if (mask != 0) fmt else AudioProcessor.AudioFormat.NOT_SET
@@ -90,13 +92,6 @@ class AudioFxChainProcessor(
                         return
                     }
                 }
-                if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass() && !karaoke.isEnded()) {
-                    karaoke.queueInput(inputBuffer)
-                    val tail = karaoke.getOutput()
-                    if (tail.hasRemaining()) {
-                        outputBuffer = runAfterKaraoke(tail, ownedStart = true)
-                    }
-                }
             }
             return
         }
@@ -113,17 +108,19 @@ class AudioFxChainProcessor(
             stage.routeBypassed = AudioStage.Sims in route
             bypassed = route
         }
-        if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass() && karaoke.isBackpressured()) {
-            val ready = karaoke.drainReadyOutput()
-            outputBuffer = if (ready.hasRemaining()) {
-                runAfterKaraoke(ready, ownedStart = true)
-            } else {
-                EMPTY_BUFFER
-            }
-            return
-        }
+
         var cur = inputBuffer
         var owned = false
+
+        if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass()) {
+            karaoke.queueInput(cur)
+            cur = karaoke.getOutput()
+            owned = true
+            if (!cur.hasRemaining()) {
+                outputBuffer = EMPTY_BUFFER
+                return
+            }
+        }
 
         if ((activeMask and BitEq) != 0) {
             eq.queueInput(cur)
@@ -177,21 +174,6 @@ class AudioFxChainProcessor(
             cur = seatPan.getOutput()
             owned = true
         }
-        if ((activeMask and BitKaraoke) != 0 && !karaoke.canBypass()) {
-            karaoke.queueInput(cur)
-            cur = karaoke.getOutput()
-            owned = true
-            if (!cur.hasRemaining()) {
-                return EMPTY_BUFFER
-            }
-        }
-        return runAfterKaraoke(cur, owned)
-
-    }
-
-    private fun runAfterKaraoke(start: ByteBuffer, ownedStart: Boolean): ByteBuffer {
-        var cur = start
-        var owned = ownedStart
         if ((activeMask and BitSilence) != 0 && !silence.canBypass()) {
             silence.inspect(cur)
         }
@@ -226,6 +208,7 @@ class AudioFxChainProcessor(
     override fun queueEndOfStream() {
         if (inputEnded) return
         inputEnded = true
+        if ((activeMask and BitKaraoke) != 0) karaoke.queueEndOfStream()
         if ((activeMask and BitEq) != 0) eq.queueEndOfStream()
         if ((activeMask and BitMixer) != 0) mixer.queueEndOfStream()
         if ((activeMask and BitStage) != 0) stage.queueEndOfStream()
@@ -237,7 +220,6 @@ class AudioFxChainProcessor(
         if ((activeMask and BitSilence) != 0) silence.queueEndOfStream()
         if ((activeMask and BitHaptic) != 0) haptic.queueEndOfStream()
         if ((activeMask and BitCrossmix) != 0) crossmix.queueEndOfStream()
-        if ((activeMask and BitKaraoke) != 0) karaoke.queueEndOfStream()
     }
 
     override fun getOutput(): ByteBuffer {
@@ -248,8 +230,8 @@ class AudioFxChainProcessor(
 
     override fun isEnded(): Boolean =
         inputEnded &&
-            ((activeMask and BitEq) == 0 || eq.isEnded()) &&
             ((activeMask and BitKaraoke) == 0 || karaoke.canBypass() || karaoke.isEnded()) &&
+            ((activeMask and BitEq) == 0 || eq.isEnded()) &&
             outputBuffer === EMPTY_BUFFER
 
     @Deprecated("Deprecated in Java")
@@ -257,6 +239,7 @@ class AudioFxChainProcessor(
         outputBuffer = EMPTY_BUFFER
         inputEnded = false
         activeMask = pendingMask
+        if ((activeMask and BitKaraoke) != 0) karaoke.flush()
         if ((activeMask and BitEq) != 0) eq.flush()
         if ((activeMask and BitMixer) != 0) mixer.flush()
         if ((activeMask and BitStage) != 0) stage.flush()
@@ -268,7 +251,6 @@ class AudioFxChainProcessor(
         if ((activeMask and BitSilence) != 0) silence.flush()
         if ((activeMask and BitHaptic) != 0) haptic.flush()
         if ((activeMask and BitCrossmix) != 0) crossmix.flush()
-        if ((activeMask and BitKaraoke) != 0) karaoke.flush()
     }
 
     override fun reset() {
@@ -277,6 +259,7 @@ class AudioFxChainProcessor(
         activeMask = 0
         pendingMask = 0
         configuredOutput = AudioProcessor.AudioFormat.NOT_SET
+        karaoke.reset()
         eq.reset()
         mixer.reset()
         stage.reset()
@@ -288,7 +271,6 @@ class AudioFxChainProcessor(
         silence.reset()
         haptic.reset()
         crossmix.reset()
-        karaoke.reset()
     }
 
     private companion object {
