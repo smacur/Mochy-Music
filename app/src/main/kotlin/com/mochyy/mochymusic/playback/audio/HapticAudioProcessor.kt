@@ -7,7 +7,7 @@ import com.mochyy.mochymusic.constants.HapticFocus
 import com.mochyy.mochymusic.constants.HapticSensitivity
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 @UnstableApi
@@ -40,7 +40,7 @@ class HapticAudioProcessor(
     private var smoothedAmplitude: Float = 0f
 
     private var lastVibrateTimeMs: Long = 0
-    private val hapticUpdateIntervalMs: Long = 30
+    private val hapticUpdateIntervalMs: Long = 35
 
     private var longTermRms: Double = 0.0
     private var shortTermRms: Double = 0.0
@@ -48,6 +48,7 @@ class HapticAudioProcessor(
 
     private var filterState1: Double = 0.0
     private var filterState2: Double = 0.0
+    private var filterState3: Double = 0.0
 
     override fun configure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
@@ -83,79 +84,104 @@ class HapticAudioProcessor(
         out.flip()
     }
 
-    private var filterState3: Double = 0.0
-    private var filterState4: Double = 0.0
-
     private fun processHaptics(inputBuffer: ByteBuffer) {
         val sampleCount = inputBuffer.remaining() / 2
-        val totalSamples = (sampleCount / channelCount) * channelCount
-        if (totalSamples <= 0) return
+        val ch = channelCount.coerceAtLeast(1)
+        val frames = sampleCount / ch
+        val totalSamples = frames * ch
+        if (frames <= 0) return
         if (pcm.size < totalSamples) pcm = ShortArray(totalSamples)
         inputBuffer.order(ByteOrder.nativeOrder())
         inputBuffer.asShortBuffer().get(pcm, 0, totalSamples)
 
         var sumSquares = 0.0
         val currentFocus = focus
-        for (i in 0 until totalSamples) {
-            val sampleValue = pcm[i].toDouble()
+        val invCh = 1.0 / ch
+        var idx = 0
+        for (f in 0 until frames) {
+            var mono = 0.0
+            for (c in 0 until ch) {
+                mono += pcm[idx++].toDouble()
+            }
+            mono *= invCh
+
             val filteredValue = when (currentFocus) {
-                HapticFocus.BALANCE -> sampleValue
+                HapticFocus.BALANCE -> mono
                 HapticFocus.BASS -> {
-                    filterState1 += 0.034 * (sampleValue - filterState1)
+                    filterState1 += 0.045 * (mono - filterState1)
                     filterState1
                 }
                 HapticFocus.VOCAL -> {
-                    val hp = 0.959 * (filterState1 + sampleValue - filterState2)
-                    filterState2 = sampleValue
+                    val hp = 0.959 * (filterState1 + mono - filterState2)
+                    filterState2 = mono
                     filterState1 = hp
                     val lp = filterState3 + 0.298 * (hp - filterState3)
                     filterState3 = lp
                     lp
                 }
                 HapticFocus.VIBE -> {
-                    filterState1 += 0.12 * (sampleValue - filterState1)
+                    filterState1 += 0.14 * (mono - filterState1)
                     filterState1
                 }
             }
             sumSquares += filteredValue * filteredValue
         }
 
-        val rms = sqrt(sumSquares / totalSamples)
+        val rms = sqrt(sumSquares / frames)
 
-        val maxRms = when (sensitivity) {
-            HapticSensitivity.HIGH -> 6000.0
-            HapticSensitivity.MEDIUM -> 12000.0
-            HapticSensitivity.LOW -> 22000.0
+        val currentSens = sensitivity
+        val maxRms = when (currentSens) {
+            HapticSensitivity.HIGH -> 3200.0
+            HapticSensitivity.MEDIUM -> 6000.0
+            HapticSensitivity.LOW -> 11000.0
+        }
+        val gamma = when (currentSens) {
+            HapticSensitivity.HIGH -> 0.72
+            HapticSensitivity.MEDIUM -> 0.90
+            HapticSensitivity.LOW -> 1.15
+        }
+        val bodyScale = when (currentSens) {
+            HapticSensitivity.HIGH -> 0.95f
+            HapticSensitivity.MEDIUM -> 0.72f
+            HapticSensitivity.LOW -> 0.48f
+        }
+        val kickFloor = when (currentSens) {
+            HapticSensitivity.HIGH -> 235
+            HapticSensitivity.MEDIUM -> 190
+            HapticSensitivity.LOW -> 135
+        }
+        val kickRatio = when (currentSens) {
+            HapticSensitivity.HIGH -> 1.22
+            HapticSensitivity.MEDIUM -> 1.32
+            HapticSensitivity.LOW -> 1.45
         }
 
-        var intensity = (rms / maxRms).toFloat().coerceIn(0f, 1f)
-        intensity = Math.pow(intensity.toDouble(), 1.5).toFloat()
-
-        if (intensity < 0.03f) {
+        var intensity = (rms / maxRms).coerceIn(0.0, 1.0).pow(gamma).toFloat()
+        if (intensity < 0.04f) {
             intensity = 0f
         }
 
         val targetAmplitude = intensity * 255f
 
-        val attackSmoothing = 0.4f
-        val decaySmoothing = 0.6f
+        // Fast attack so kicks hit immediately, moderate decay for rich rumble
+        val attackSmoothing = 0.15f
+        val decaySmoothing = 0.50f
 
-        if (targetAmplitude > smoothedAmplitude) {
-            smoothedAmplitude = (smoothedAmplitude * attackSmoothing) + (targetAmplitude * (1f - attackSmoothing))
+        smoothedAmplitude = if (targetAmplitude > smoothedAmplitude) {
+            (smoothedAmplitude * attackSmoothing) + (targetAmplitude * (1f - attackSmoothing))
         } else {
-            smoothedAmplitude = (smoothedAmplitude * decaySmoothing) + (targetAmplitude * (1f - decaySmoothing))
+            (smoothedAmplitude * decaySmoothing) + (targetAmplitude * (1f - decaySmoothing))
         }
 
         val finalAmplitude = smoothedAmplitude.toInt().coerceIn(0, 255)
 
-        shortTermRms = (shortTermRms * 0.6) + (rms * 0.4)
-        longTermRms = (longTermRms * 0.98) + (rms * 0.02)
+        shortTermRms = (shortTermRms * 0.55) + (rms * 0.45)
+        longTermRms = (longTermRms * 0.97) + (rms * 0.03)
         val currentTime = System.currentTimeMillis()
 
         var isHighlight = false
-
-        if (shortTermRms > (longTermRms * 1.6) && shortTermRms > 1500.0) {
-            if (currentTime - lastKickTimeMs > 150) {
+        if (shortTermRms > (longTermRms * kickRatio) && shortTermRms > 900.0) {
+            if (currentTime - lastKickTimeMs > 120) {
                 isHighlight = true
                 lastKickTimeMs = currentTime
             }
@@ -165,11 +191,10 @@ class HapticAudioProcessor(
             lastVibrateTimeMs = currentTime
 
             if (isHighlight) {
-
-                onHapticUpdate(finalAmplitude.coerceAtLeast(150), true)
-            } else if (finalAmplitude > 40) {
-
-                onHapticUpdate(finalAmplitude / 4, false)
+                onHapticUpdate(finalAmplitude.coerceAtLeast(kickFloor).coerceAtMost(255), true)
+            } else if (finalAmplitude > 24) {
+                val bodyAmp = (finalAmplitude * bodyScale).toInt().coerceIn(30, 240)
+                onHapticUpdate(bodyAmp, false)
             }
         }
     }
@@ -191,6 +216,11 @@ class HapticAudioProcessor(
         outputBuffer = EMPTY_BUFFER
         inputEnded = false
         smoothedAmplitude = 0f
+        shortTermRms = 0.0
+        longTermRms = 0.0
+        filterState1 = 0.0
+        filterState2 = 0.0
+        filterState3 = 0.0
         if (pendingFormat != AudioProcessor.AudioFormat.NOT_SET) {
             sampleRate = pendingFormat.sampleRate
             channelCount = pendingFormat.channelCount
