@@ -42,9 +42,27 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import com.mochyy.mochymusic.constants.KaraokeEnabledKey
 import com.mochyy.mochymusic.constants.KaraokeVocalLevelKey
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import com.mochyy.mochymusic.playback.audio.KaraokeCacheManager
 import com.mochyy.mochymusic.playback.audio.KaraokeCacheState
+import com.mochyy.mochymusic.playback.audio.KaraokeFinalScore
 import com.mochyy.mochymusic.playback.audio.KaraokeModelManager
+import com.mochyy.mochymusic.playback.audio.KaraokePitch
+import com.mochyy.mochymusic.playback.audio.KaraokeScore
+import com.mochyy.mochymusic.playback.audio.KaraokeScoreEnabledKey
+import com.mochyy.mochymusic.playback.audio.KaraokeScoringController
+import com.mochyy.mochymusic.playback.audio.KaraokeScoringState
 import com.mochyy.mochymusic.playback.audio.KaraokeState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -274,8 +292,40 @@ fun LyricsScreen(
     var showKaraokeSlider by remember { mutableStateOf(karaokeEnabled) }
     val karaokeCacheState by KaraokeCacheManager.state.collectAsState()
     val karaokeModelStatus by KaraokeModelManager.status.collectAsState()
+    val (karaokeScoreEnabled, onKaraokeScoreEnabledChange) = rememberPreference(KaraokeScoreEnabledKey, defaultValue = false)
+    val karaokeScoringState by KaraokeScoringController.state.collectAsState()
+    val karaokeFinalScore by KaraokeScoringController.finalScore.collectAsState()
+    val context = LocalContext.current
+    val latestMetadata by rememberUpdatedState(mediaMetadata)
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            if (karaokeVocalLevel > KaraokeScoringController.VOICE_OFF) {
+                onKaraokeVocalLevelChange(0f)
+                KaraokeState.update(karaokeEnabled, 0f)
+            }
+            onKaraokeScoreEnabledChange(true)
+            KaraokeScoringController.setEnabled(true)
+        } else {
+            onKaraokeScoreEnabledChange(false)
+            KaraokeScoringController.setEnabled(false)
+        }
+    }
     LaunchedEffect(karaokeEnabled) {
         if (karaokeEnabled) showKaraokeSlider = true
+    }
+    LaunchedEffect(karaokeScoreEnabled) {
+        KaraokeScoringController.setEnabled(karaokeScoreEnabled)
+    }
+    DisposableEffect(playerConnection) {
+        KaraokeScoringController.attach(
+            context = context,
+            player = { playerConnection.player },
+            songId = { latestMetadata?.id },
+            songTitle = { latestMetadata?.title.orEmpty() },
+        )
+        onDispose { KaraokeScoringController.detach() }
     }
 
     LaunchedEffect(mediaMetadata?.id) {
@@ -591,6 +641,43 @@ fun LyricsScreen(
                     .clip(RoundedCornerShape(10.dp))
 
                     .clickable { if (immersive) immersive = false else onClose() }
+            )
+        }
+
+        // End-of-song Karaoke Final Score summary card
+        AnimatedVisibility(
+            visible = karaokeFinalScore != null,
+            enter = fadeIn(tween(220)) + slideInVertically(tween(240)) { -it / 2 },
+            exit = fadeOut(tween(180)),
+        ) {
+            karaokeFinalScore?.let { result ->
+                KaraokeFinalScoreCard(
+                    result = result,
+                    onDismiss = { KaraokeScoringController.dismissFinal() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = LyricsHeaderArtX, vertical = 4.dp),
+                )
+            }
+        }
+
+        // Live Karaoke Singing Score + Pitch Contour HUD (visible when Karaoke & Scoring are enabled)
+        AnimatedVisibility(
+            visible = karaokeEnabled && karaokeScoreEnabled && karaokeFinalScore == null &&
+                karaokeScoringState !is KaraokeScoringState.Off,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(160)),
+        ) {
+            KaraokeScoringHud(
+                state = karaokeScoringState,
+                onMuteVocals = {
+                    onKaraokeVocalLevelChange(0f)
+                    KaraokeState.update(karaokeEnabled, 0f)
+                },
+                onRequestMic = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LyricsHeaderArtX, vertical = 4.dp),
             )
         }
 
@@ -931,30 +1018,75 @@ fun LyricsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(end = 8.dp)
-                                .height(36.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .padding(horizontal = 12.dp),
+                                .padding(end = 8.dp),
                         ) {
-                            KaraokeVocalBar(
-                                value = karaokeVocalLevel,
-                                onValueChange = { value ->
-                                    onKaraokeVocalLevelChange(value)
-                                    KaraokeState.update(karaokeEnabled, value)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${(karaokeVocalLevel * 100f).roundToInt()}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = Color.White.copy(alpha = 0.90f),
-                                textAlign = TextAlign.End,
-                                maxLines = 1,
-                                modifier = Modifier.width(32.dp),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp),
+                            ) {
+                                KaraokeVocalBar(
+                                    value = karaokeVocalLevel,
+                                    onValueChange = { value ->
+                                        onKaraokeVocalLevelChange(value)
+                                        KaraokeState.update(karaokeEnabled, value)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "${(karaokeVocalLevel * 100f).roundToInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color.White.copy(alpha = 0.90f),
+                                    textAlign = TextAlign.End,
+                                    maxLines = 1,
+                                    modifier = Modifier.width(32.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (karaokeScoreEnabled) Color.White.copy(alpha = 0.28f)
+                                        else Color.White.copy(alpha = 0.14f)
+                                    )
+                                    .clickable {
+                                        if (karaokeScoreEnabled) {
+                                            onKaraokeScoreEnabledChange(false)
+                                            KaraokeScoringController.setEnabled(false)
+                                        } else {
+                                            val granted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO,
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (granted) {
+                                                if (karaokeVocalLevel > KaraokeScoringController.VOICE_OFF) {
+                                                    onKaraokeVocalLevelChange(0f)
+                                                    KaraokeState.update(karaokeEnabled, 0f)
+                                                }
+                                                onKaraokeScoreEnabledChange(true)
+                                                KaraokeScoringController.setEnabled(true)
+                                            } else {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        }
+                                    },
+                            ) {
+                                Icon(
+                                    imageVector = KaraokeScoreIcon,
+                                    contentDescription = "Ocena śpiewu",
+                                    tint = if (karaokeScoreEnabled) Color(0xFFFDE047) else Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                         }
                     }
 
@@ -1296,6 +1428,372 @@ private val KaraokeMicIcon: ImageVector by lazy {
             quadTo(20.36f, 13.96f, 20.20f, 15.15f)
             quadTo(20.04f, 13.96f, 18.85f, 13.80f)
             quadTo(20.04f, 13.64f, 20.20f, 12.45f)
+            close()
+        }
+    }.build()
+}
+
+@Composable
+private fun KaraokeScoringHud(
+    state: KaraokeScoringState,
+    onMuteVocals: () -> Unit,
+    onRequestMic: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (state) {
+        is KaraokeScoringState.Scoring -> {
+            val scoreValue = state.score
+            val scoreText = if (scoreValue.isNaN()) "—" else scoreValue.roundToInt().coerceIn(0, 100).toString()
+            val accentColor = when {
+                scoreValue.isNaN() -> Color.White.copy(alpha = 0.85f)
+                scoreValue >= 80.0 -> Color(0xFF4ADE80)
+                scoreValue >= 60.0 -> Color(0xFFFDE047)
+                scoreValue >= 40.0 -> Color(0xFFFB923C)
+                else -> Color(0xFFFB7185)
+            }
+            val pulse = rememberInfiniteTransition(label = "micPulse")
+            val dotAlpha by pulse.animateFloat(
+                initialValue = 0.35f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(700),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "micDotAlpha",
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = modifier
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.White.copy(alpha = 0.13f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.width(50.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.listening) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF4ADE80).copy(alpha = dotAlpha)),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = scoreText,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = accentColor,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = if (state.listening) "OCENA" else "PAUZA",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 9.sp,
+                        color = Color.White.copy(alpha = 0.65f),
+                        maxLines = 1,
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                KaraokePitchRibbon(
+                    listening = state.listening,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+            }
+        }
+
+        else -> {
+            val (message, actionLabel, onAction) = when (state) {
+                KaraokeScoringState.WaitingForAi ->
+                    Triple("Czekam na gotowy podkład AI do oceny śpiewu…", null, null)
+                KaraokeScoringState.PreparingReference ->
+                    Triple("Analizowanie linii melodii wokalu…", null, null)
+                KaraokeScoringState.NotScored ->
+                    Triple("Utwór głównie mówiony (rap) — bez oceny wysokości", null, null)
+                KaraokeScoringState.VoiceOn ->
+                    Triple("Ścisz wokal do 0%, aby włączyć ocenę", "Ścisz", onMuteVocals)
+                is KaraokeScoringState.NoMic ->
+                    if (state.needsPermission) {
+                        Triple("Wymagany dostęp do mikrofonu do oceny śpiewu", "Zezwól", onRequestMic)
+                    } else {
+                        Triple("Nie udało się otworzyć mikrofonu", null, null)
+                    }
+                KaraokeScoringState.Off, is KaraokeScoringState.Scoring ->
+                    Triple("", null, null)
+            }
+            if (message.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .then(if (onAction != null) Modifier.clickable { onAction() } else Modifier)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = KaraokeScoreIcon,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.78f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (actionLabel != null) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.22f))
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KaraokePitchRibbon(
+    listening: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    var frameTick by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
+    LaunchedEffect(listening) {
+        if (!listening) return@LaunchedEffect
+        while (true) {
+            withFrameMillis { frameTick = it }
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        @Suppress("UNUSED_VARIABLE")
+        val tick = frameTick
+
+        val score = KaraokeScoringController.activeScore ?: return@Canvas
+        val ref = score.ref
+        if (ref.isEmpty()) return@Canvas
+
+        val sung = score.sung
+        val credit = score.credit
+        val keyShift = score.key
+
+        val nowMs = KaraokeScoringController.liveSongPositionMs()
+        val centerFrame = (nowMs * 16.0 - KaraokePitch.LEN / 2.0) / KaraokePitch.HOP
+        val windowHalfFrames = 125.0 // ±2.5 seconds visible around playhead
+        val startIdx = (centerFrame - windowHalfFrames).toInt().coerceAtLeast(0)
+        val endIdx = (centerFrame + windowHalfFrames).toInt().coerceAtMost(ref.size - 1)
+
+        var minMidi = Float.POSITIVE_INFINITY
+        var maxMidi = Float.NEGATIVE_INFINITY
+        for (i in startIdx..endIdx) {
+            val r = ref[i]
+            if (!r.isNaN()) {
+                val shifted = r + keyShift
+                if (shifted < minMidi) minMidi = shifted
+                if (shifted > maxMidi) maxMidi = shifted
+            }
+        }
+        if (minMidi.isInfinite()) {
+            minMidi = 54f
+            maxMidi = 72f
+        } else {
+            val span = (maxMidi - minMidi).coerceAtLeast(16f)
+            val mid = (minMidi + maxMidi) * 0.5f
+            minMidi = mid - span * 0.62f
+            maxMidi = mid + span * 0.62f
+        }
+        val midiSpan = (maxMidi - minMidi).coerceAtLeast(12f)
+
+        val w = size.width
+        val h = size.height
+        val padY = 4.dp.toPx()
+        val usableH = (h - padY * 2f).coerceAtLeast(1f)
+        val pxPerFrame = (w / (windowHalfFrames * 2.0)).toFloat()
+
+        fun xOf(f: Int): Float = ((f - (centerFrame - windowHalfFrames)) * pxPerFrame).toFloat()
+        fun yOf(midi: Float): Float = padY + (1f - ((midi - minMidi) / midiSpan).coerceIn(0f, 1f)) * usableH
+
+        drawLine(
+            color = Color.White.copy(alpha = 0.25f),
+            start = Offset(w * 0.5f, 2f),
+            end = Offset(w * 0.5f, h - 2f),
+            strokeWidth = 1.5.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+
+        val barH = 4.dp.toPx()
+        var i = startIdx
+        while (i <= endIdx) {
+            val r = ref[i]
+            if (r.isNaN()) {
+                i++
+                continue
+            }
+            val startSeg = i
+            var sumMidi = r + keyShift
+            var cnt = 1
+            var j = i + 1
+            while (j <= endIdx && !ref[j].isNaN() && kotlin.math.abs((ref[j] + keyShift) - (sumMidi / cnt)) <= 0.75f) {
+                sumMidi += ref[j] + keyShift
+                cnt++
+                j++
+            }
+            val avgMidi = sumMidi / cnt
+            val x1 = xOf(startSeg).coerceIn(0f, w)
+            val x2 = xOf(j).coerceIn(0f, w)
+            val y = yOf(avgMidi)
+            val isPast = j <= centerFrame
+            drawRoundRect(
+                color = Color.White.copy(alpha = if (isPast) 0.22f else 0.48f),
+                topLeft = Offset(x1, y - barH * 0.5f),
+                size = Size((x2 - x1).coerceAtLeast(3f), barH),
+                cornerRadius = CornerRadius(barH * 0.5f, barH * 0.5f),
+            )
+            i = j
+        }
+
+        val dotR = 2.6.dp.toPx()
+        val refMid = (minMidi + maxMidi) * 0.5f
+        val drawEnd = minOf(endIdx, centerFrame.toInt() + 1)
+        for (k in startIdx..drawEnd) {
+            val s = sung[k]
+            if (s.isNaN()) continue
+            val anchor = if (!ref[k].isNaN()) ref[k] + keyShift else refMid
+            var folded = s
+            while (folded - anchor > 6f) folded -= 12f
+            while (folded - anchor < -6f) folded += 12f
+            val c = credit[k]
+            val dotColor = when {
+                !c.isNaN() && c >= 0.75f -> Color(0xFF4ADE80)
+                !c.isNaN() && c >= 0.35f -> Color(0xFFFDE047)
+                !c.isNaN() -> Color(0xFFFB7185)
+                !ref[k].isNaN() -> {
+                    val dist = KaraokeScore.chroma(s - (ref[k] + keyShift))
+                    when {
+                        dist <= 0.6f -> Color(0xFF4ADE80)
+                        dist <= 1.1f -> Color(0xFFFDE047)
+                        else -> Color(0xFFFB7185)
+                    }
+                }
+                else -> Color.White.copy(alpha = 0.55f)
+            }
+            drawCircle(
+                color = dotColor,
+                radius = dotR,
+                center = Offset(xOf(k), yOf(folded)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KaraokeFinalScoreCard(
+    result: KaraokeFinalScore,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scoreInt = result.score.roundToInt().coerceIn(0, 100)
+    val (gradeLabel, gradeColor) = when (result.grade) {
+        KaraokeScore.Grade.SUPERSTAR -> "SUPERSTAR" to Color(0xFF4ADE80)
+        KaraokeScore.Grade.GREAT -> "ŚWIETNIE" to Color(0xFFFDE047)
+        KaraokeScore.Grade.GOOD -> "DOBRZE" to Color(0xFFFB923C)
+        KaraokeScore.Grade.KEEP_GOING -> "TRENUJ DALEJ" to Color(0xFFFB7185)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.16f))
+            .clickable { onDismiss() }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Icon(
+            imageVector = KaraokeScoreIcon,
+            contentDescription = null,
+            tint = gradeColor,
+            modifier = Modifier.size(26.dp),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = gradeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = gradeColor,
+                maxLines = 1,
+            )
+            Text(
+                text = result.title.ifBlank { "Wynik karaoke" },
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = "$scoreInt/100",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = "OK",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.22f))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+// Crisp star-badge icon for toggling live singing score
+private val KaraokeScoreIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "KaraokeScore",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.White)) {
+            moveTo(12.0f, 2.5f)
+            lineTo(14.85f, 8.28f)
+            lineTo(21.22f, 9.20f)
+            lineTo(16.61f, 13.70f)
+            lineTo(17.70f, 20.05f)
+            lineTo(12.0f, 17.05f)
+            lineTo(6.30f, 20.05f)
+            lineTo(7.39f, 13.70f)
+            lineTo(2.78f, 9.20f)
+            lineTo(9.15f, 8.28f)
             close()
         }
     }.build()
