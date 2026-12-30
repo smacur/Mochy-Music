@@ -65,6 +65,41 @@ sealed interface KaraokeCacheState {
     data class Error(val mediaId: String, val message: String) : KaraokeCacheState
 }
 
+internal class KaraokeVocalsReader(
+    private val raf: RandomAccessFile,
+    val sampleRate: Int,
+    val totalFrames: Long,
+) : AutoCloseable {
+    private var raw = ByteArray(0)
+
+    fun read(startFrame: Long, frames: Int, outStereo: FloatArray): Int {
+        if (frames <= 0 || startFrame >= totalFrames) return 0
+        val count = minOf(frames.toLong(), totalFrames - startFrame).toInt()
+        val needBytes = count * BYTES_PER_CACHED_FRAME
+        if (raw.size < needBytes) raw = ByteArray(needBytes)
+        raf.seek(CACHE_HEADER_BYTES + startFrame * BYTES_PER_CACHED_FRAME)
+        var got = 0
+        while (got < needBytes) {
+            val n = raf.read(raw, got, needBytes - got)
+            if (n <= 0) break
+            got += n
+        }
+        val framesGot = got / BYTES_PER_CACHED_FRAME
+        val sb = ByteBuffer.wrap(raw, 0, framesGot * BYTES_PER_CACHED_FRAME)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer()
+        val inv = 1f / 32768f
+        for (i in 0 until framesGot * 2) {
+            outStereo[i] = sb.get(i) * inv
+        }
+        return framesGot
+    }
+
+    override fun close() {
+        runCatching { raf.close() }
+    }
+}
+
 internal class KaraokeCacheSession(
     val mediaId: String,
     val file: File,
@@ -156,10 +191,20 @@ object KaraokeCacheManager {
         }
     }
 
+    internal fun openCompletedVocals(context: Context, mediaId: String): KaraokeVocalsReader? {
+        val session = sessions[mediaId]?.takeIf { it.complete && it.file.exists() }
+            ?: readCompletedHeader(cacheFileFor(context.applicationContext, mediaId), mediaId)
+            ?: return null
+        if (session.sampleRate <= 0 || session.readyFrames <= 0L) return null
+        val raf = runCatching { RandomAccessFile(session.file, "r") }.getOrNull() ?: return null
+        return KaraokeVocalsReader(raf, session.sampleRate, session.readyFrames)
+    }
+
     fun clearCache(context: Context) {
         cancelActive()
         sessions.clear()
         runCatching { cacheDir(context).listFiles()?.forEach { it.delete() } }
+        KaraokeScoringController.clearCache(context)
     }
 
     private fun cacheDir(context: Context): File =
@@ -1903,7 +1948,7 @@ private class KaraokeRadix4Fft(val n: Int) {
 }
 
 // Fast streaming zero-phase Kaiser-windowed polyphase sinc resampler (12 zero crossings = >75 dB stopband, 2.6x faster)
-private class KaraokeSincResampler(private val channels: Int, private val from: Int, private val to: Int) {
+internal class KaraokeSincResampler(private val channels: Int, private val from: Int, private val to: Int) {
     private val ratio = from.toDouble() / to
     private val cutoff = minOf(1.0, to.toDouble() / from)
     private val reach = (ZEROS / cutoff).toInt() + 1
