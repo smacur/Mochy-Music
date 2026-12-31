@@ -46,13 +46,12 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
 private const val KARAOKE_TAG = "KaraokeAudio"
 private const val CACHE_DIR_NAME = "karaoke_cache"
-private const val CACHE_MAGIC = 0x4B415236 // "KAR6" (Spleeter FULL 2-net direct stems: accL, accR, vocL, vocR)
+private const val CACHE_MAGIC = 0x4B415237 // "KAR7" (Spleeter FULL 2-net melody & stereo-harmony preserving stems)
 private const val CACHE_HEADER_BYTES = 24L
 private const val BYTES_PER_CACHED_FRAME = 8 // 4x Short: accL, accR, vocL, vocR
 private const val MAX_CACHE_BYTES = 250L * 1024L * 1024L
@@ -876,7 +875,7 @@ class KaraokeAudioProcessor(
                 }
             }
 
-            // Pump-free constant makeup gain (+1.9 dB at 0% vocal, 0 dB at 100%) + transparent soft limiter
+            // Pump-free constant makeup gain (+1.3 dB at 0% vocal, 0 dB at 100%) + transparent soft limiter
             val makeup = 1f + (1f - g) * MAKEUP_BOOST
             val finalL = softLimit(outL * makeup)
             val finalR = softLimit(outR * makeup)
@@ -1221,7 +1220,7 @@ class KaraokeAudioProcessor(
         const val DRIFT_DROP_MATCH = 0.22f
         const val RECHECK_ALIGN_MS = 20_000L
         const val LAG_FADE_FRAMES = 512
-        const val MAKEUP_BOOST = 0.24f
+        const val MAKEUP_BOOST = 0.16f
     }
 }
 
@@ -1518,24 +1517,30 @@ private class KaraokeSpleeterSeparator(
             .asFloatBuffer()
     } else null
 
-    // Smoothly zeroes vocal mask below 85Hz and ramps to 1.0 by 150Hz so kick punch & bass stay full
-    private val bassProtect = FloatArray(BINS) { k ->
+    // Frequency-aware vocal mask weighting:
+    // - Protects bass, kick & warm synth/piano fundamentals below 105..190Hz
+    // - Gently protects brass brilliance, guitar/synth harmonics & strings above 6.5..11kHz (1.0 -> 0.50)
+    private val vocalBandWeight = FloatArray(BINS) { k ->
         val hz = k.toFloat() * RATE / N_FFT
         when {
-            hz <= 85f -> 0f
-            hz < 150f -> (0.5 * (1.0 - cos(PI * (hz - 85f) / 65f))).toFloat()
-            else -> 1f
+            hz <= 105f -> 0f
+            hz < 190f -> (0.5 * (1.0 - cos(PI * (hz - 105f) / 85f))).toFloat()
+            hz <= 6_500f -> 1f
+            else -> {
+                val t = ((hz - 6_500f) / (11_025f - 6_500f)).coerceIn(0f, 1f)
+                1f - 0.50f * t * t * (3f - 2f * t)
+            }
         }
     }
 
-    // Smoothly tapers vocal extension above 11kHz (0.45 -> 0 by 15.5kHz) to remove vocal sibilance without dulling cymbals
+    // Gentle high-air rolloff above 11kHz (0.25 -> 0 by 14kHz) so cymbals & brass sparkle stay intact
     private val highAirTaper = FloatArray(SPEC - BINS) { idx ->
         val hz = (BINS + idx).toFloat() * RATE / N_FFT
         when {
-            hz >= 15_500f -> 0f
+            hz >= 14_000f -> 0f
             else -> {
-                val frac = ((15_500f - hz) / (15_500f - 11_025f)).coerceIn(0f, 1f)
-                0.45f * frac * frac
+                val frac = ((14_000f - hz) / (14_000f - 11_025f)).coerceIn(0f, 1f)
+                0.25f * frac * frac
             }
         }
     }
@@ -1646,55 +1651,102 @@ private class KaraokeSpleeterSeparator(
             accompFuture?.get()
         }
 
+        val chStride = FRAMES * BINS
         if (accompSession != null) {
-            // Asymmetric 2-network Wiener mask:
-            // - Pure instrument bins (r < 0.08..0.24) are spared so drums, guitars & synths stay full
-            // - Vocal-dominant bins (r > 0.50) are sharpened cleanly toward 1.0 so lead & chorus vocals vanish
-            for (ch in 0 until 2) {
-                val chOff = ch * FRAMES * BINS
-                for (f in 0 until FRAMES) {
-                    val base = chOff + f * BINS
-                    for (k in 0 until BINS) {
-                        val idx = base + k
-                        val v = maskBuf[idx]
-                        val a = accompBuf[idx]
-                        val v2 = v * v
-                        val a2 = a * a
-                        val r = (v2 / (v2 + a2 + EPS)).coerceIn(0f, 1f)
-                        val shaped = when {
-                            r <= 0.08f -> 0f
-                            r < 0.24f -> {
-                                val t = (r - 0.08f) / 0.16f
-                                r * t * t * (3f - 2f * t)
-                            }
-                            r <= 0.50f -> r
-                            else -> {
-                                val u = (r - 0.50f) / 0.50f
-                                (0.50f + 0.50f * (1f - (1f - u).pow(1.65f))).coerceIn(0f, 1f)
-                            }
+            // Stereo-aware lead-vocal Wiener mask (Apple Music Sing style):
+            // - Protects panned melodic instruments (brass, synths, guitars) & stereo backing harmonies via center coherence
+            // - Avoids aggressive over-boosting so centered melodies aren't hollowed out, while still cutting lead vocals ~85-94%
+            for (f in 0 until FRAMES) {
+                val lrArr = specRe[0][f]
+                val liArr = specIm[0][f]
+                val rrArr = specRe[1][f]
+                val riArr = specIm[1][f]
+                val fOff = f * BINS
+                for (k in 0 until BINS) {
+                    val lr = lrArr[k]
+                    val li = liArr[k]
+                    val rr = rrArr[k]
+                    val ri = riArr[k]
+                    val corr = lr * rr + li * ri
+                    val pow = 0.5f * (lr * lr + li * li + rr * rr + ri * ri)
+                    val panCenter = (corr / (pow + EPS)).coerceIn(0f, 1f)
+                    val centerWeight = when {
+                        panCenter <= PAN_WIDE_FLOOR -> WIDE_VOCAL_CUT
+                        panCenter >= PAN_CENTER_FULL -> 1f
+                        else -> {
+                            val t = (panCenter - PAN_WIDE_FLOOR) / (PAN_CENTER_FULL - PAN_WIDE_FLOOR)
+                            WIDE_VOCAL_CUT + (1f - WIDE_VOCAL_CUT) * (t * t * (3f - 2f * t))
                         }
-                        maskBuf[idx] = shaped * bassProtect[k]
                     }
+                    val weight = centerWeight * vocalBandWeight[k]
+
+                    val idxL = fOff + k
+                    val vL = maskBuf[idxL]
+                    val aL = accompBuf[idxL] * ACCOMP_MELODY_BIAS
+                    val rL = ((vL * vL) / (vL * vL + aL * aL + EPS)).coerceIn(0f, 1f)
+                    val sL = when {
+                        rL <= VOX_GATE_LOW -> 0f
+                        rL < VOX_GATE_HIGH -> {
+                            val t = (rL - VOX_GATE_LOW) / (VOX_GATE_HIGH - VOX_GATE_LOW)
+                            rL * t * t * (3f - 2f * t)
+                        }
+                        else -> rL.coerceAtMost(MAX_LEAD_CUT)
+                    }
+                    maskBuf[idxL] = sL * weight
+
+                    val idxR = chStride + idxL
+                    val vR = maskBuf[idxR]
+                    val aR = accompBuf[idxR] * ACCOMP_MELODY_BIAS
+                    val rR = ((vR * vR) / (vR * vR + aR * aR + EPS)).coerceIn(0f, 1f)
+                    val sR = when {
+                        rR <= VOX_GATE_LOW -> 0f
+                        rR < VOX_GATE_HIGH -> {
+                            val t = (rR - VOX_GATE_LOW) / (VOX_GATE_HIGH - VOX_GATE_LOW)
+                            rR * t * t * (3f - 2f * t)
+                        }
+                        else -> rR.coerceAtMost(MAX_LEAD_CUT)
+                    }
+                    maskBuf[idxR] = sR * weight
                 }
             }
         } else {
-            for (ch in 0 until 2) {
-                val chOff = ch * FRAMES * BINS
-                for (f in 0 until FRAMES) {
-                    val base = chOff + f * BINS
-                    for (k in 0 until BINS) {
-                        val idx = base + k
+            for (f in 0 until FRAMES) {
+                val lrArr = specRe[0][f]
+                val liArr = specIm[0][f]
+                val rrArr = specRe[1][f]
+                val riArr = specIm[1][f]
+                val fOff = f * BINS
+                for (k in 0 until BINS) {
+                    val lr = lrArr[k]
+                    val li = liArr[k]
+                    val rr = rrArr[k]
+                    val ri = riArr[k]
+                    val corr = lr * rr + li * ri
+                    val pow = 0.5f * (lr * lr + li * li + rr * rr + ri * ri)
+                    val panCenter = (corr / (pow + EPS)).coerceIn(0f, 1f)
+                    val centerWeight = when {
+                        panCenter <= PAN_WIDE_FLOOR -> WIDE_VOCAL_CUT
+                        panCenter >= PAN_CENTER_FULL -> 1f
+                        else -> {
+                            val t = (panCenter - PAN_WIDE_FLOOR) / (PAN_CENTER_FULL - PAN_WIDE_FLOOR)
+                            WIDE_VOCAL_CUT + (1f - WIDE_VOCAL_CUT) * (t * t * (3f - 2f * t))
+                        }
+                    }
+                    val weight = centerWeight * vocalBandWeight[k]
+
+                    for (ch in 0 until 2) {
+                        val idx = ch * chStride + fOff + k
                         val r = (maskBuf[idx] / (mag[idx] + EPS)).coerceIn(0f, 1f)
                         val r2 = r * r
-                        val shaped = when {
-                            r2 <= 0.10f -> 0f
-                            r2 < 0.28f -> {
-                                val t = (r2 - 0.10f) / 0.18f
+                        val s = when {
+                            r2 <= VOX_GATE_LOW -> 0f
+                            r2 < VOX_GATE_HIGH -> {
+                                val t = (r2 - VOX_GATE_LOW) / (VOX_GATE_HIGH - VOX_GATE_LOW)
                                 r2 * t * t * (3f - 2f * t)
                             }
-                            else -> r2
+                            else -> r2.coerceAtMost(MAX_LEAD_CUT)
                         }
-                        maskBuf[idx] = shaped * bassProtect[k]
+                        maskBuf[idx] = s * weight
                     }
                 }
             }
@@ -1856,6 +1908,13 @@ private class KaraokeSpleeterSeparator(
         private const val EPS = 1e-10f
         private const val INV_NORM = 1f / 1.5f
         private const val EXT_FROM = 896
+        private const val ACCOMP_MELODY_BIAS = 1.12f
+        private const val VOX_GATE_LOW = 0.14f
+        private const val VOX_GATE_HIGH = 0.34f
+        private const val MAX_LEAD_CUT = 0.94f
+        private const val PAN_WIDE_FLOOR = 0.20f
+        private const val PAN_CENTER_FULL = 0.68f
+        private const val WIDE_VOCAL_CUT = 0.22f
         private val WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
         private val pool by lazy {
             Executors.newFixedThreadPool(4) { r ->
