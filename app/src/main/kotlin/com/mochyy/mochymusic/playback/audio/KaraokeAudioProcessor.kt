@@ -46,14 +46,15 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
 private const val KARAOKE_TAG = "KaraokeAudio"
 private const val CACHE_DIR_NAME = "karaoke_cache"
-private const val CACHE_MAGIC = 0x4B415235 // "KAR5" (Spleeter FULL 2-net accompaniment-safe Wiener vocals PCM)
+private const val CACHE_MAGIC = 0x4B415236 // "KAR6" (Spleeter FULL 2-net direct stems: accL, accR, vocL, vocR)
 private const val CACHE_HEADER_BYTES = 24L
-private const val BYTES_PER_CACHED_FRAME = 4 // 2x Short: vocL, vocR
+private const val BYTES_PER_CACHED_FRAME = 8 // 4x Short: accL, accR, vocL, vocR
 private const val MAX_CACHE_BYTES = 250L * 1024L * 1024L
 private const val MAX_SOURCE_BYTES = 120L * 1024L * 1024L
 private const val EXPECTED_CHUNK_CAP = 1024L * 1024L // Matches MusicService.CHUNK_LENGTH
@@ -90,8 +91,10 @@ internal class KaraokeVocalsReader(
             .order(ByteOrder.LITTLE_ENDIAN)
             .asShortBuffer()
         val inv = 1f / 32768f
-        for (i in 0 until framesGot * 2) {
-            outStereo[i] = sb.get(i) * inv
+        for (i in 0 until framesGot) {
+            val base = i * 4
+            outStereo[i * 2] = sb.get(base + 2) * inv
+            outStereo[i * 2 + 1] = sb.get(base + 3) * inv
         }
         return framesGot
     }
@@ -323,7 +326,7 @@ object KaraokeCacheManager {
                 vocalsSession = sessionHolder.vocalsSession,
                 accompSession = sessionHolder.accompSession,
             )
-            val backResampler = KaraokeSincResampler(2, KaraokeSpleeterSeparator.RATE, sampleRate)
+            val backResampler = KaraokeSincResampler(4, KaraokeSpleeterSeparator.RATE, sampleRate)
             val reader = KaraokePieceReader(
                 dec = dec,
                 first = firstPiece,
@@ -332,18 +335,18 @@ object KaraokeCacheManager {
             )
 
             var writtenFrames = 0L
-            var writeBuf = ByteBuffer.allocate(128 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+            var writeBuf = ByteBuffer.allocate(256 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
-            fun writeStereoVocals(samples: FloatArray) {
-                val frames = samples.size / 2
+            fun writeStereoStems(samples: FloatArray) {
+                val frames = samples.size / 4
                 if (frames <= 0) return
                 val needBytes = frames * BYTES_PER_CACHED_FRAME
                 if (writeBuf.capacity() < needBytes) {
                     writeBuf = ByteBuffer.allocate(needBytes).order(ByteOrder.LITTLE_ENDIAN)
                 }
                 writeBuf.clear()
-                for (i in 0 until frames * 2) {
-                    val s = (samples[i] * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                for (i in 0 until frames * 4) {
+                    val s = (samples[i].coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                     writeBuf.putShort(s)
                 }
                 writeBuf.flip()
@@ -359,10 +362,10 @@ object KaraokeCacheManager {
             try {
                 while (!isCancelled()) {
                     val in44 = reader.next() ?: break
-                    val vocals44 = spleeter.feed(in44, isCancelled)
+                    val stems44 = spleeter.feed(in44, isCancelled)
                     if (isCancelled()) break
-                    if (vocals44.isNotEmpty()) {
-                        writeStereoVocals(backResampler.push(vocals44))
+                    if (stems44.isNotEmpty()) {
+                        writeStereoStems(backResampler.push(stems44))
                     }
                 }
             } finally {
@@ -381,9 +384,9 @@ object KaraokeCacheManager {
                 runCatching { cacheFile.delete() }
                 return
             }
-            if (tail44.isNotEmpty()) writeStereoVocals(backResampler.push(tail44))
+            if (tail44.isNotEmpty()) writeStereoStems(backResampler.push(tail44))
             val resampTail = backResampler.finish()
-            if (resampTail.isNotEmpty()) writeStereoVocals(resampTail)
+            if (resampTail.isNotEmpty()) writeStereoStems(resampTail)
 
             writeHeader(raf, sampleRate, writtenFrames, complete = true)
             cacheSession.readyFrames = writtenFrames
@@ -623,9 +626,9 @@ class KaraokeAudioProcessor(
     private var streamSamplePos: Long = 0L
     private var smoothedVocalGain: Float = 0.15f
     private var aiMixBlend: Float = 0f
-    private var inEnv: Float = 0f
-    private var outEnv: Float = 0f
-    private var makeupGain: Float = 1f
+    private var activeLag: Long = 0L
+    private var prevLag: Long = 0L
+    private var lagFadeRem: Int = 0
 
     // Cross-correlation alignment state (allocated lazily only when Karaoke is enabled)
     private val ringLock = Any()
@@ -659,6 +662,8 @@ class KaraokeAudioProcessor(
             if (alignedFor != mediaId) {
                 alignedFor = null
                 alignedLag = 0L
+                activeLag = 0L
+                lagFadeRem = 0
             }
             synchronized(ringLock) { ringFilled = 0 }
         }
@@ -678,9 +683,6 @@ class KaraokeAudioProcessor(
         if (!KaraokeState.enabled || outputFormat == AudioFormat.NOT_SET) {
             needsAnchor = true
             aiMixBlend = 0f
-            inEnv = 0f
-            outEnv = 0f
-            makeupGain = 1f
             releaseRing()
             return true
         }
@@ -715,9 +717,6 @@ class KaraokeAudioProcessor(
         needsAnchor = true
         recheckAlign = true
         aiMixBlend = 0f
-        inEnv = 0f
-        outEnv = 0f
-        makeupGain = 1f
         return outputFormat
     }
 
@@ -759,17 +758,23 @@ class KaraokeAudioProcessor(
         val inv16 = 1f / 32768f
         val invVoc16 = 1f / 32767f
         val glide = 1f - exp(-1f / (0.03f * sr.toFloat()))
-        val envAlpha = 1f - exp(-1f / (0.22f * sr.toFloat()))
-        val gainAlpha = 1f - exp(-1f / (0.15f * sr.toFloat()))
         val locked = id != null && alignedFor == id
-        val lag = if (locked) alignedLag else 0L
+        val targetLag = if (locked) alignedLag else 0L
+        if (locked && targetLag != activeLag) {
+            if (aiMixBlend < 0.01f) {
+                activeLag = targetLag
+                lagFadeRem = 0
+            } else {
+                prevLag = activeLag
+                activeLag = targetLag
+                lagFadeRem = LAG_FADE_FRAMES
+            }
+        }
 
         var g = smoothedVocalGain
         var blend = aiMixBlend
         var pos = streamSamplePos
-        var curInEnv = inEnv
-        var curOutEnv = outEnv
-        var curMakeup = makeupGain
+        var curLagFade = lagFadeRem
 
         val recordMono = session != null && id != null
         val monoStartPos = pos
@@ -800,18 +805,35 @@ class KaraokeAudioProcessor(
 
             if (locked && session != null && session.sampleRate > 0) {
                 val cacheSr = session.sampleRate.toLong()
-                val shiftedPos = pos + lag
+                val shiftedPos = pos + activeLag
                 val cacheFrame = if (cacheSr == sr) shiftedPos else (shiftedPos * cacheSr) / sr
                 val ready = session.readyFrames
                 if (cacheFrame in 0L until ready) {
                     val idx = loadFrameIndex(session, cacheFrame)
                     if (idx >= 0) {
-                        val base = idx * 2
-                        val vL = pageShorts.get(base) * invVoc16
-                        val vR = pageShorts.get(base + 1) * invVoc16
-                        val remove = 1f - g
-                        aiL = inL - remove * vL
-                        aiR = inR - remove * vR
+                        val base = idx * 4
+                        val aL = pageShorts.get(base) * invVoc16
+                        val aR = pageShorts.get(base + 1) * invVoc16
+                        val vL = pageShorts.get(base + 2) * invVoc16
+                        val vR = pageShorts.get(base + 3) * invVoc16
+                        // Direct phase-coherent stem synthesis: zero phase cancellation or sibilance leakage
+                        aiL = aL + g * vL
+                        aiR = aR + g * vR
+                        if (curLagFade > 0) {
+                            val oldPos = pos + prevLag
+                            val oldFrame = if (cacheSr == sr) oldPos else (oldPos * cacheSr) / sr
+                            val oldIdx = if (oldFrame in 0L until ready) loadFrameIndex(session, oldFrame) else -1
+                            if (oldIdx >= 0) {
+                                val ob = oldIdx * 4
+                                val oldL = (pageShorts.get(ob) + g * pageShorts.get(ob + 2)) * invVoc16
+                                val oldR = (pageShorts.get(ob + 1) + g * pageShorts.get(ob + 3)) * invVoc16
+                                val wOld = curLagFade.toFloat() / LAG_FADE_FRAMES.toFloat()
+                                val wNew = 1f - wOld
+                                aiL = oldL * wOld + aiL * wNew
+                                aiR = oldR * wOld + aiR * wNew
+                            }
+                            curLagFade--
+                        }
                         hasAi = true
                         if (!session.complete && cacheFrame >= ready - FADE_MARGIN_FRAMES) {
                             fadeDownEarly = true
@@ -854,19 +876,10 @@ class KaraokeAudioProcessor(
                 }
             }
 
-            val inP = 0.5f * (inL * inL + inR * inR)
-            val outP = 0.5f * (outL * outL + outR * outR)
-            curInEnv += (inP - curInEnv) * envAlpha
-            curOutEnv += (outP - curOutEnv) * envAlpha
-            // Gently restore backing-track loudness without amplifying pure-vocal pauses or noise
-            val targetMakeup = if (curInEnv > 1e-5f && curOutEnv > curInEnv * 0.12f && curOutEnv < curInEnv) {
-                sqrt(curInEnv / curOutEnv).coerceIn(1f, MAX_MAKEUP_GAIN)
-            } else {
-                1f
-            }
-            curMakeup += (targetMakeup - curMakeup) * gainAlpha
-            val finalL = softLimit(outL * curMakeup)
-            val finalR = softLimit(outR * curMakeup)
+            // Pump-free constant makeup gain (+1.9 dB at 0% vocal, 0 dB at 100%) + transparent soft limiter
+            val makeup = 1f + (1f - g) * MAKEUP_BOOST
+            val finalL = softLimit(outL * makeup)
+            val finalR = softLimit(outR * makeup)
 
             if (isFloat) {
                 buffer.putFloat(finalL)
@@ -877,6 +890,7 @@ class KaraokeAudioProcessor(
             }
             pos++
         }
+        lagFadeRem = curLagFade
 
         if (recordMono) {
             rememberMono(id!!, monoScratch, frames, monoStartPos)
@@ -885,9 +899,6 @@ class KaraokeAudioProcessor(
         smoothedVocalGain = g
         aiMixBlend = blend
         streamSamplePos = pos
-        inEnv = curInEnv
-        outEnv = curOutEnv
-        makeupGain = curMakeup
 
         buffer.flip()
         outputBuffer = buffer
@@ -956,7 +967,7 @@ class KaraokeAudioProcessor(
         var misses = 0
         while (!Thread.currentThread().isInterrupted) {
             try {
-                Thread.sleep(if (alignedFor == null) 180L else 400L)
+                Thread.sleep(if (alignedFor == null) 60L else 350L)
             } catch (_: InterruptedException) {
                 return
             }
@@ -971,7 +982,8 @@ class KaraokeAudioProcessor(
                 continue
             }
             val sr = sampleRateNow
-            val alignFrames = (sr * 3) / 2 // 1.5s correlation window
+            // Full-mix correlation locks reliably on just 0.5s (even on drums-only intros!)
+            val alignFrames = sr / 2
             val snapshot = synchronized(ringLock) {
                 val id = ringSong
                 if (ring.isEmpty() || id == null || ringFilled < alignFrames) return@synchronized null
@@ -991,20 +1003,18 @@ class KaraokeAudioProcessor(
             lastCheck = now
             recheckAlign = false
 
-            val result = runCatching { correlateVocals(id, music, startFrame, sr) }.getOrNull() ?: continue
+            val result = runCatching { correlateMix(id, music, startFrame, sr) }.getOrNull() ?: continue
             val (bestLag, rho) = result
             if (rho >= MIN_ALIGN_MATCH) {
                 misses = 0
-                val acceptLag = !locked || abs(bestLag - alignedLag) <= 2L || rho >= STRONG_ALIGN_MATCH
-                if (acceptLag) {
-                    if (!locked || alignedLag != bestLag) {
-                        Timber.tag(KARAOKE_TAG).i(
-                            "Aligned Spleeter vocals for $id: lag=$bestLag frames (${bestLag * 1000 / sr}ms), rho=${"%.2f".format(rho)}"
-                        )
-                    }
+                val shouldUpdate = !locked || abs(bestLag - alignedLag) > 24L
+                if (shouldUpdate) {
+                    Timber.tag(KARAOKE_TAG).i(
+                        "Aligned Spleeter stems for $id: lag=$bestLag frames (${bestLag * 1000 / sr}ms), rho=${"%.2f".format(rho)}"
+                    )
                     alignedLag = bestLag
-                    alignedFor = id
                 }
+                alignedFor = id
             } else if (rho >= 0f && rho < DRIFT_DROP_MATCH && locked && ++misses >= 3) {
                 Timber.tag(KARAOKE_TAG).i("Alignment drifted for $id (rho=${"%.2f".format(rho)}), re-locking")
                 alignedFor = null
@@ -1012,7 +1022,7 @@ class KaraokeAudioProcessor(
         }
     }
 
-    private fun correlateVocals(id: String, music: FloatArray, startFrame: Long, sr: Int): Pair<Long, Float>? {
+    private fun correlateMix(id: String, music: FloatArray, startFrame: Long, sr: Int): Pair<Long, Float>? {
         val session = KaraokeCacheManager.getSession(id) ?: return null
         val cacheSr = session.sampleRate
         if (!session.file.exists() || cacheSr <= 0) return null
@@ -1028,7 +1038,8 @@ class KaraokeAudioProcessor(
         }
         if (needEndCache > ready) return null
 
-        val vocMono = FloatArray(span)
+        // Reconstruct full mix (acc + voc) from cache so correlation works even on 100% instrumental intros
+        val mixMono = FloatArray(span)
         val cacheStart = if (cacheSr == sr) readStart else (readStart * cacheSr.toLong()) / sr.toLong()
         val cacheEnd = if (cacheSr == sr) {
             readStart + span
@@ -1054,9 +1065,10 @@ class KaraokeAudioProcessor(
             if (cacheSr == sr) {
                 val dstOff = (a - readStart).toInt()
                 for (i in 0 until framesGot) {
-                    val l = bb.get(i * 2)
-                    val r = bb.get(i * 2 + 1)
-                    vocMono[dstOff + i] = (l + r) * inv
+                    val base = i * 4
+                    val sum = bb.get(base).toInt() + bb.get(base + 1).toInt() +
+                        bb.get(base + 2).toInt() + bb.get(base + 3).toInt()
+                    mixMono[dstOff + i] = sum * inv
                 }
             } else if (framesGot >= 2) {
                 val scale = cacheSr.toDouble() / sr.toDouble()
@@ -1065,16 +1077,20 @@ class KaraokeAudioProcessor(
                     val idx = cf.toInt()
                     if (idx in 0 until framesGot - 1) {
                         val frac = (cf - idx).toFloat()
-                        val s0 = (bb.get(idx * 2) + bb.get(idx * 2 + 1)) * inv
-                        val s1 = (bb.get((idx + 1) * 2) + bb.get((idx + 1) * 2 + 1)) * inv
-                        vocMono[i] = s0 + (s1 - s0) * frac
+                        val b0 = idx * 4
+                        val b1 = (idx + 1) * 4
+                        val s0 = (bb.get(b0).toInt() + bb.get(b0 + 1).toInt() +
+                            bb.get(b0 + 2).toInt() + bb.get(b0 + 3).toInt()) * inv
+                        val s1 = (bb.get(b1).toInt() + bb.get(b1 + 1).toInt() +
+                            bb.get(b1 + 2).toInt() + bb.get(b1 + 3).toInt()) * inv
+                        mixMono[i] = s0 + (s1 - s0) * frac
                     }
                 }
             }
         }
 
         var ve = 0.0
-        for (v in vocMono) ve += v * v
+        for (v in mixMono) ve += v * v
         var me = 0.0
         for (m in music) me += m * m
         if (ve / span < 1e-6 || me / music.size < 1e-6) return 0L to -1f
@@ -1087,7 +1103,7 @@ class KaraokeAudioProcessor(
         val br = FloatArray(size)
         val bi = FloatArray(size)
         System.arraycopy(music, 0, ar, 0, music.size)
-        System.arraycopy(vocMono, 0, br, 0, vocMono.size)
+        System.arraycopy(mixMono, 0, br, 0, mixMono.size)
         fft.transform(ar, ai, inverse = false)
         fft.transform(br, bi, inverse = false)
         for (k in 0 until size) {
@@ -1108,11 +1124,9 @@ class KaraokeAudioProcessor(
         }
         var ve2 = 0.0
         for (i in best until best + music.size) {
-            val v = vocMono[i]
+            val v = mixMono[i]
             ve2 += v * v
         }
-        // Instrumental / quiet-vocal window: inconclusive, do not treat as alignment drift
-        if (ve2 / me.coerceAtLeast(1e-12) < 0.025) return 0L to -1f
         val rho = (bestV.toDouble() / sqrt(me * ve2.coerceAtLeast(1e-12))).toFloat()
         return (best - maxLag).toLong() to rho
     }
@@ -1174,10 +1188,11 @@ class KaraokeAudioProcessor(
         inputEnded = false
         needsAnchor = true
         recheckAlign = true
-        aiMixBlend = 0f
-        inEnv = 0f
-        outEnv = 0f
-        makeupGain = 1f
+        lagFadeRem = 0
+        // Keep aiMixBlend warm if we already have an AI lock for the active track (zero DSP glitch on seek)
+        if (activeMediaId == null || alignedFor != activeMediaId) {
+            aiMixBlend = 0f
+        }
         synchronized(ringLock) { ringFilled = 0 }
         spectralDsp.reset()
         if (!KaraokeModelManager.isModelReady(context)) {
@@ -1201,12 +1216,12 @@ class KaraokeAudioProcessor(
         const val FADE_MARGIN_FRAMES = 1536L
         const val BLEND_STEP = 1f / 1440f // ~30ms smooth crossfade @48kHz
         const val RING_SECONDS = 4
-        const val MAX_LAG_MS = 150
-        const val MIN_ALIGN_MATCH = 0.20f
-        const val STRONG_ALIGN_MATCH = 0.28f
-        const val DRIFT_DROP_MATCH = 0.14f
+        const val MAX_LAG_MS = 300
+        const val MIN_ALIGN_MATCH = 0.45f
+        const val DRIFT_DROP_MATCH = 0.22f
         const val RECHECK_ALIGN_MS = 20_000L
-        const val MAX_MAKEUP_GAIN = 1.48f
+        const val LAG_FADE_FRAMES = 512
+        const val MAKEUP_BOOST = 0.24f
     }
 }
 
@@ -1503,24 +1518,24 @@ private class KaraokeSpleeterSeparator(
             .asFloatBuffer()
     } else null
 
-    // Smoothly zeroes vocal mask below 95Hz and ramps to 1.0 by 175Hz so kick punch & bass guitar stay full
+    // Smoothly zeroes vocal mask below 85Hz and ramps to 1.0 by 150Hz so kick punch & bass stay full
     private val bassProtect = FloatArray(BINS) { k ->
         val hz = k.toFloat() * RATE / N_FFT
         when {
-            hz <= 95f -> 0f
-            hz < 175f -> (0.5 * (1.0 - cos(PI * (hz - 95f) / 80f))).toFloat()
+            hz <= 85f -> 0f
+            hz < 150f -> (0.5 * (1.0 - cos(PI * (hz - 85f) / 65f))).toFloat()
             else -> 1f
         }
     }
 
-    // Gentle high-air rolloff above 11kHz (tapers 0.35 -> 0 by 14.5kHz) so cymbals & sparkle stay untouched
+    // Smoothly tapers vocal extension above 11kHz (0.45 -> 0 by 15.5kHz) to remove vocal sibilance without dulling cymbals
     private val highAirTaper = FloatArray(SPEC - BINS) { idx ->
         val hz = (BINS + idx).toFloat() * RATE / N_FFT
         when {
-            hz >= 14_500f -> 0f
+            hz >= 15_500f -> 0f
             else -> {
-                val frac = ((14_500f - hz) / (14_500f - 11_025f)).coerceIn(0f, 1f)
-                0.35f * frac * frac
+                val frac = ((15_500f - hz) / (15_500f - 11_025f)).coerceIn(0f, 1f)
+                0.45f * frac * frac
             }
         }
     }
@@ -1632,8 +1647,9 @@ private class KaraokeSpleeterSeparator(
         }
 
         if (accompSession != null) {
-            // Accompaniment-protective 2-network Wiener mask: suppresses instrument bleed (<16% vocal ratio)
-            // so snares, guitars, and synths stay full while true vocals still cancel cleanly.
+            // Asymmetric 2-network Wiener mask:
+            // - Pure instrument bins (r < 0.08..0.24) are spared so drums, guitars & synths stay full
+            // - Vocal-dominant bins (r > 0.50) are sharpened cleanly toward 1.0 so lead & chorus vocals vanish
             for (ch in 0 until 2) {
                 val chOff = ch * FRAMES * BINS
                 for (f in 0 until FRAMES) {
@@ -1641,19 +1657,23 @@ private class KaraokeSpleeterSeparator(
                     for (k in 0 until BINS) {
                         val idx = base + k
                         val v = maskBuf[idx]
-                        val a = accompBuf[idx] * ACCOMP_BIAS
+                        val a = accompBuf[idx]
                         val v2 = v * v
                         val a2 = a * a
-                        val raw = (v2 / (v2 + a2 + EPS)).coerceIn(0f, 1f)
-                        val gated = when {
-                            raw <= VOX_GATE_LOW -> 0f
-                            raw >= VOX_GATE_HIGH -> raw
+                        val r = (v2 / (v2 + a2 + EPS)).coerceIn(0f, 1f)
+                        val shaped = when {
+                            r <= 0.08f -> 0f
+                            r < 0.24f -> {
+                                val t = (r - 0.08f) / 0.16f
+                                r * t * t * (3f - 2f * t)
+                            }
+                            r <= 0.50f -> r
                             else -> {
-                                val t = (raw - VOX_GATE_LOW) / (VOX_GATE_HIGH - VOX_GATE_LOW)
-                                raw * t * t * (3f - 2f * t)
+                                val u = (r - 0.50f) / 0.50f
+                                (0.50f + 0.50f * (1f - (1f - u).pow(1.65f))).coerceIn(0f, 1f)
                             }
                         }
-                        maskBuf[idx] = gated * bassProtect[k]
+                        maskBuf[idx] = shaped * bassProtect[k]
                     }
                 }
             }
@@ -1664,17 +1684,17 @@ private class KaraokeSpleeterSeparator(
                     val base = chOff + f * BINS
                     for (k in 0 until BINS) {
                         val idx = base + k
-                        val ratio = (maskBuf[idx] / (mag[idx] + EPS)).coerceIn(0f, 1f)
-                        val raw = ratio * ratio
-                        val gated = when {
-                            raw <= 0.20f -> 0f
-                            raw >= 0.48f -> raw
-                            else -> {
-                                val t = (raw - 0.20f) / 0.28f
-                                raw * t * t * (3f - 2f * t)
+                        val r = (maskBuf[idx] / (mag[idx] + EPS)).coerceIn(0f, 1f)
+                        val r2 = r * r
+                        val shaped = when {
+                            r2 <= 0.10f -> 0f
+                            r2 < 0.28f -> {
+                                val t = (r2 - 0.10f) / 0.18f
+                                r2 * t * t * (3f - 2f * t)
                             }
+                            else -> r2
                         }
-                        maskBuf[idx] = gated * bassProtect[k]
+                        maskBuf[idx] = shaped * bassProtect[k]
                     }
                 }
             }
@@ -1697,13 +1717,21 @@ private class KaraokeSpleeterSeparator(
         chunk++
         val finalUpTo = chunk * FRAMES * HOP
         val ready = (finalUpTo - outStart).toInt()
-        val emit = FloatArray(maxOf(0, ready) * 2)
+        val emit = FloatArray(maxOf(0, ready) * 4)
         var n = 0
         for (i in 0 until ready) {
             val song = (outStart + i) - PAD
             if (song < 0L || song >= fed) continue
-            emit[n * 2] = acc[i * 2] * INV_NORM
-            emit[n * 2 + 1] = acc[i * 2 + 1] * INV_NORM
+            val inIdx = ((outStart + i) - inStart).toInt()
+            val vL = acc[i * 2] * INV_NORM
+            val vR = acc[i * 2 + 1] * INV_NORM
+            val aL = input[inIdx * 2] - vL
+            val aR = input[inIdx * 2 + 1] - vR
+            val dst = n * 4
+            emit[dst] = aL
+            emit[dst + 1] = aR
+            emit[dst + 2] = vL
+            emit[dst + 3] = vR
             n++
         }
         System.arraycopy(acc, ready * 2, acc, 0, acc.size - ready * 2)
@@ -1721,7 +1749,7 @@ private class KaraokeSpleeterSeparator(
                 "onnx=${(tOnnx - tFft) / 1_000_000L}ms ifft=${(tEnd - tOnnx) / 1_000_000L}ms " +
                 "total=${(tEnd - t0) / 1_000_000L}ms"
         )
-        return emit.copyOf(n * 2)
+        return emit.copyOf(n * 4)
     }
 
     private fun forward(s: Scratch, first: Long, f: Int) {
@@ -1828,9 +1856,6 @@ private class KaraokeSpleeterSeparator(
         private const val EPS = 1e-10f
         private const val INV_NORM = 1f / 1.5f
         private const val EXT_FROM = 896
-        private const val ACCOMP_BIAS = 1.25f
-        private const val VOX_GATE_LOW = 0.16f
-        private const val VOX_GATE_HIGH = 0.42f
         private val WORKERS = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
         private val pool by lazy {
             Executors.newFixedThreadPool(4) { r ->
@@ -1883,10 +1908,10 @@ private class KaraokeSpectralCenterDsp {
         for (f in 0..half) {
             val hz = f * binHz
             bandWeight[f] = when {
-                hz < 180f -> 0f
-                hz < 320f -> (hz - 180f) / 140f
-                hz <= 4_200f -> 1f
-                hz < 6_500f -> 1f - (hz - 4_200f) / 2_300f
+                hz < 160f -> 0f
+                hz < 300f -> (hz - 160f) / 140f
+                hz <= 5_000f -> 1f
+                hz < 8_000f -> 1f - (hz - 5_000f) / 3_000f
                 else -> 0f
             }
         }
@@ -1925,8 +1950,7 @@ private class KaraokeSpectralCenterDsp {
         }
         fft.transform(zRe, zIm, inverse = false)
 
-        // Cap fallback DSP mid-cut at 78% so center snare & instruments never vanish while AI prepares
-        val remove = (1f - vocalLevel.coerceIn(0f, 1f)) * 0.78f
+        val remove = (1f - vocalLevel.coerceIn(0f, 1f)) * 0.88f
         if (remove > 1e-4f) {
             for (f in 1 until half) {
                 val bw = bandWeight[f]
@@ -1940,10 +1964,9 @@ private class KaraokeSpectralCenterDsp {
                 val corr = lr * rr + li * ri
                 val pow = 0.5f * (lr * lr + li * li + rr * rr + ri * ri)
                 val ratio = corr / (pow + 1e-10f)
-                // Only target dead-center vocals (>0.80 coherence), leaving panned guitars & synths intact
-                if (ratio > 0.80f) {
-                    val t = ((ratio - 0.80f) / 0.20f).coerceIn(0f, 1f)
-                    val mask = (t * t) * bw
+                if (ratio > 0.72f) {
+                    val t = ((ratio - 0.72f) / 0.28f).coerceIn(0f, 1f)
+                    val mask = (t * sqrt(t)) * bw
                     val gain = 1f - mask * remove
                     val mr = 0.5f * (lr + rr)
                     val mi = 0.5f * (li + ri)
@@ -2128,6 +2151,25 @@ internal class KaraokeSincResampler(private val channels: Int, private val from:
                     val dst = n * 2
                     block[dst] = accL
                     block[dst + 1] = accR
+                } else if (channels == 4) {
+                    var c0 = 0f
+                    var c1 = 0f
+                    var c2 = 0f
+                    var c3 = 0f
+                    var at = base
+                    for (i in 0 until taps) {
+                        val c = h[i]
+                        c0 += buf[at] * c
+                        c1 += buf[at + 1] * c
+                        c2 += buf[at + 2] * c
+                        c3 += buf[at + 3] * c
+                        at += 4
+                    }
+                    val dst = n * 4
+                    block[dst] = c0
+                    block[dst + 1] = c1
+                    block[dst + 2] = c2
+                    block[dst + 3] = c3
                 } else {
                     for (ch in 0 until channels) {
                         var acc = 0f
